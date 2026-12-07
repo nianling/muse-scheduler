@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Muse 定时发信（指定会话）
 // @namespace    https://github.com/pingmike2/muse-scheduler
-// @version      1.0.5
-// @description  在 muse.ai 网页端按计划把文本消息自动发送到指定会话（/thread/xxx）。纯浏览器脚本，无后端依赖，只需保持一个已登录的标签页开着。
+// @version      1.1.0
+// @description  在 muse.ai 网页端按计划把文本消息自动发送到主聊天或指定旁聊。纯浏览器脚本，无后端依赖，只需保持一个已登录的标签页开着。
 // @author       pingmike2
 // @match        https://muse.ai/*
 // @match        https://*.muse.ai/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.0.5';
+  const VERSION = '1.1.0';
   const STATE_KEY = 'm2a_sched_state_v1';
   const TABS_KEY = 'm2a_sched_tabs';
   const NAV_KEY = 'm2a_sched_nav';
@@ -29,6 +29,10 @@
   const LOCK_TTL = 4 * 60 * 1000;
   const SEND_TIMEOUT = 6 * 60 * 1000;
   const MAX_LOGS = 40;
+  const MAIN_CHAT = '/';
+  const HATCH_COMPOSER = '[data-hatch-composer-root]';
+  const HATCH_ACTIONS = '[data-hatch-composer-action-slot]';
+  const HATCH_APPROVALS = '[data-hatch-composer-approval-stack]';
 
   let busy = false;
   let busySince = 0;
@@ -120,6 +124,15 @@
   function threadOfPath(p) {
     const m = String(p || '').match(/^\/thread\/([A-Za-z0-9_-]+)/);
     return m ? m[1] : '';
+  }
+
+  function chatPath(path) {
+    if (path === MAIN_CHAT) return MAIN_CHAT;
+    return String(path || '').match(/^\/thread\/[A-Za-z0-9_-]+(?=\/?$)/)?.[0] || '';
+  }
+
+  function chatLabel(path) {
+    return path === MAIN_CHAT ? '主聊天' : path;
   }
 
   function normThread(v) {
@@ -316,17 +329,85 @@
     return lines.join('\n');
   }
 
-  function nextDaily(hhmm, from) {    const parts = String(hhmm || '09:00').split(':').map(Number);
+  function nextDaily(hhmm, from) {
+    const parts = String(hhmm || '09:00').split(':').map(Number);
     const d = new Date(from);
     d.setHours(parts[0] || 0, parts[1] || 0, 0, 0);
     if (d.getTime() <= from) d.setDate(d.getDate() + 1);
     return d.getTime();
   }
 
+  function parseCronField(field, min, max, names = []) {
+    const numberOf = value => {
+      if (/^\d+$/.test(value)) return Number(value);
+      const index = names.indexOf(value);
+      return index < 0 ? NaN : min + index;
+    };
+    const values = new Set();
+    for (const part of field.split(',')) {
+      const match = /^(\*|[0-9]+|[A-Z]{3})(?:-([0-9]+|[A-Z]{3}))?(?:\/([0-9]+))?$/.exec(part);
+      if (!match) return null;
+      const [, start, end, stride] = match;
+      if ((start === '*' && end) || (stride && start !== '*' && !end)) return null;
+      const first = start === '*' ? min : numberOf(start);
+      const last = start === '*' ? max : end ? numberOf(end) : first;
+      const step = stride ? Number(stride) : 1;
+      if (!(first >= min && last <= max && first <= last) || !Number.isSafeInteger(step) || step < 1) return null;
+      for (let value = first; value <= last; value += step) values.add(value);
+    }
+    return values;
+  }
+
+  function parseCron(expr) {
+    const fields = String(expr || '').trim().toUpperCase().split(/\s+/);
+    if (fields.length !== 5) return null;
+    const [minute, hour, day, month, weekday] = fields;
+    const minutes = parseCronField(minute, 0, 59);
+    const hours = parseCronField(hour, 0, 23);
+    const days = parseCronField(day, 1, 31);
+    const months = parseCronField(month, 1, 12, 'JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC'.split(' '));
+    const weekdays = parseCronField(weekday, 0, 7, 'SUN MON TUE WED THU FRI SAT'.split(' '));
+    if (!minutes || !hours || !days || !months || !weekdays) return null;
+    if (weekdays.delete(7)) weekdays.add(0);
+    return { minutes, hours, days, months, weekdays, requireBothDays: day.startsWith('*') || weekday.startsWith('*') };
+  }
+
+  function nextCron(cron, from) {
+    const minuteMs = 60 * 1000;
+    const start = new Date(from);
+    // Weekdays and leap dates repeat every 400 Gregorian years.
+    const limit = new Date(start.getFullYear() + 400, start.getMonth(), start.getDate() + 1).getTime();
+    let at = Math.floor(from / minuteMs) * minuteMs + minuteMs;
+    while (at < limit) {
+      const d = new Date(at);
+      const year = d.getFullYear();
+      const month = d.getMonth();
+      if (!cron.months.has(month + 1)) {
+        at = new Date(year, month + 1, 1).getTime();
+        continue;
+      }
+      const day = cron.days.has(d.getDate());
+      const weekday = cron.weekdays.has(d.getDay());
+      const matchesDay = cron.requireBothDays ? day && weekday : day || weekday;
+      if (!matchesDay) {
+        at = new Date(year, month, d.getDate() + 1).getTime();
+        continue;
+      }
+      // Advance in real minutes so skipped and repeated local times are handled correctly.
+      if (cron.hours.has(d.getHours()) && cron.minutes.has(d.getMinutes())) return at;
+      at += minuteMs;
+    }
+    return 0;
+  }
+
   function computeNext(task, from) {
     const s = task.schedule || {};
     if (s.type === 'interval') return from + Math.max(1, Number(s.minutes) || 30) * 60000;
     if (s.type === 'daily') return nextDaily(s.time, from);
+    if (s.type === 'cron') {
+      const cron = parseCron(s.expr);
+      return cron ? nextCron(cron, from) : 0;
+    }
     if (s.type === 'once') return Number(s.at) || 0;
     return from + 3600000;
   }
@@ -335,6 +416,7 @@
     const s = task.schedule || {};
     if (s.type === 'interval') return `每 ${Math.max(1, Number(s.minutes) || 30)} 分钟`;
     if (s.type === 'daily') return `每天 ${s.time || '09:00'}`;
+    if (s.type === 'cron') return `Cron ${s.expr}`;
     return `一次 ${fmt(Number(s.at) || 0)}`;
   }
 
@@ -364,7 +446,7 @@
     });
   }
 
-  async function waitIdle(maxMs, stallMs) {
+  async function waitIdle(maxMs, stallMs, findTarget) {
     const t0 = now();
     const sig = () => {
       const nodes = document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"],div[class*="hatch-agent-bubble"]');
@@ -375,7 +457,7 @@
     let lastSig = sig();
     let lastChange = now();
     while (now() - t0 < maxMs) {
-      if (!isGenerating()) return { idle: true, stalled: false };
+      if (!isGenerating(findTarget())) return { idle: true, stalled: false };
       const cur = sig();
       if (cur !== lastSig) {
         lastSig = cur;
@@ -390,10 +472,12 @@
 
   /* ---------------- 页面操作 ---------------- */
 
-  function findComposer() {
+  function findComposer(main = chatPath(location.pathname) === MAIN_CHAT) {
     const all = [...document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]')]
-      .filter(isPageControl);
+      .filter(el => isPageControl(el) && !el.disabled && !el.readOnly && el.getAttribute('aria-disabled') !== 'true');
     if (!all.length) return null;
+    const hatch = main ? all.filter(el => (el.tagName === 'TEXTAREA' || el.isContentEditable) && el.closest(HATCH_COMPOSER)) : [];
+    if (main && new Set(hatch.map(el => el.closest(HATCH_COMPOSER))).size !== 1) return null;
     const boxed = all.filter(el => {
       try { return !!el.closest('[data-testid*="composer" i]'); } catch (_) { return false; }
     });
@@ -403,7 +487,7 @@
         return !!(f && f.querySelector('[data-testid*="composer" i]'));
       } catch (_) { return false; }
     });
-    const pool = inForm.length ? inForm : (boxed.length ? boxed : all);
+    const pool = main ? hatch : (inForm.length ? inForm : (boxed.length ? boxed : all));
     const score = el => {
       const r = el.getBoundingClientRect();
       let s = Math.max(1, r.width) * Math.max(1, r.height);
@@ -421,15 +505,18 @@
   }
 
   function composerHasDraft() {
-    const el = findComposer();
-    return !!(el && composerText(el).trim());
+    const composers = chatPath(location.pathname) === MAIN_CHAT
+      ? [...document.querySelectorAll(`${HATCH_COMPOSER} textarea, ${HATCH_COMPOSER} [contenteditable="true"]`)].filter(isPageControl)
+      : [findComposer(false)];
+    return composers.some(el => composerText(el).trim());
   }
 
   function panelHasDraft() {
     if (!panelEl) return false;
     const t = panelEl.querySelector('#m2a-thread');
     const x = panelEl.querySelector('#m2a-text');
-    return !!((t && t.value.trim()) || (x && x.value.trim()));
+    const cron = panelEl.querySelector('#m2a-cron');
+    return !!(t?.value.trim() || x?.value.trim() || (panelEl.querySelector('#m2a-type').value === 'cron' && cron?.value.trim()));
   }
 
   function onScreen(el, pad) {
@@ -442,12 +529,12 @@
     } catch (_) { return false; }
   }
 
-  function isGenerating() {
-    let scope = null;
-    try {
-      const c = findComposer();
-      if (c) scope = composerScope(c);
-    } catch (_) {}
+  function isGenerating(composer = findComposer()) {
+    const scope = composer && composerScope(composer);
+    if (chatPath(location.pathname) === MAIN_CHAT) {
+      return !!scope && (scope.getAttribute('aria-busy') === 'true' ||
+        [...scope.querySelectorAll('[data-testid="hatch-composer-stop-button"]')].some(isVisible));
+    }
     const hit = [...document.querySelectorAll('button,[role="button"]')].some(b => {
       const raw = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.innerText || '');
       if (!/stop|停止/i.test(raw)) return false;
@@ -473,19 +560,15 @@
     } catch (_) {}
   }
 
-  function userBubbles() {
+  function userBubbles(main) {
     try {
+      if (main) return [...document.querySelectorAll('[data-message-item][data-message-role="user"]')];
       return [...document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')]
         .filter(el => !/hatch-agent-bubble-bg/.test(String(el.className || '')));
     } catch (_) { return []; }
   }
 
-  function userBubbleCount() {
-    return userBubbles().length;
-  }
-
-  function lastUserBubbleText() {
-    const bubbles = userBubbles();
+  function lastUserBubbleText(bubbles) {
     for (let i = bubbles.length - 1; i >= 0; i--) {
       const t = String(bubbles[i].innerText || '').trim();
       if (t) return t;
@@ -556,7 +639,8 @@
 
   function composerScope(composer) {
     try {
-      return composer.closest('form') || composer.closest('[data-testid*="composer" i]') || composer.parentElement;
+      return (chatPath(location.pathname) === MAIN_CHAT && composer.closest(HATCH_COMPOSER)) || composer.closest('form') ||
+        composer.closest('[data-testid*="composer" i]') || composer.parentElement;
     } catch (_) {
       return composer.parentElement;
     }
@@ -596,7 +680,7 @@
     }
   }
 
-  function sendCandidates(composer, beforeBtns) {
+  function sendCandidates(composer, beforeBtns, main = false) {
     const out = [];
     const all = [...document.querySelectorAll('button,[role="button"]')].filter(isPageControl);
     const scope = composerScope(composer);
@@ -605,10 +689,18 @@
       : [];
     const exactRe = /^(send|send message|send now|发送|发送消息)$/i;
     const labelOf = b => (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
-    const exact = b => exactRe.test(labelOf(b));
+    const exact = b => exactRe.test(labelOf(b)) || b.getAttribute('data-testid') === 'hatch-composer-send-button';
     const loose = b => /send|发送/i.test(sendLabel(b));
     const usable = b => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !btnBad(b);
     const push = (tag, el) => { if (el) out.push({ tag, el }); };
+
+    if (main) {
+      const canSend = b => usable(b) && !b.closest(HATCH_APPROVALS);
+      const actions = inner.filter(b => b.closest(HATCH_ACTIONS));
+      const lastAction = actions.at(-1);
+      push('主聊天发送', inner.find(b => canSend(b) && exact(b)) || (lastAction && canSend(lastAction) ? lastAction : null));
+      return out;
+    }
 
     push('框内发送', inner.find(b => usable(b) && exact(b)) || inner.find(b => usable(b) && loose(b)));
 
@@ -647,52 +739,61 @@
     });
   }
 
-  async function attemptSend(composer, text, beforeBtns, ok) {
+  async function attemptSend(composer, text, beforeBtns, ok, checkTarget, main) {
     const tried = [];
     const pref = readState().settings.sendPref || '';
-    const keepText = () => {
+    const restoreSendText = () => {
+      if (main) return;
+      dismissPopup();
       const cur = composerText(composer).trim();
       if (cur && cur !== text.trim()) fillComposer(composer, text);
     };
-    const cands = sendCandidates(composer, beforeBtns);
+    const cands = sendCandidates(composer, beforeBtns, main);
     if (pref.indexOf('btn|') === 0) {
       const i = cands.findIndex(c => btnKey(c.el) === pref);
       if (i > 0) cands.unshift(cands.splice(i, 1)[0]);
     }
     for (const c of cands) {
-      if (ok()) return { ok: true, how: '页面已确认', tried };
+      if (tried.length && ok()) return { ok: true, how: '页面已确认', tried };
+      checkTarget();
       const label = (sendLabel(c.el).trim().replace(/\s+/g, ' ').slice(0, 32)) || c.el.tagName.toLowerCase();
+      if (!c.el.isConnected) continue;
       clickButton(c.el);
       tried.push(c.tag + ':' + label);
       addLog('尝试发送（' + c.tag + '）：' + label, 'info');
       await sleep(500);
       scrollChatToBottom();
       if (await waitFor(ok, 2500, 200)) return { ok: true, how: c.tag + '：' + label, tried, el: c.el };
-      dismissPopup();
-      keepText();
+      checkTarget();
+      restoreSendText();
     }
     const keys = [['Ctrl+Enter', { ctrlKey: true }], ['Enter', {}]];
-    if (pref.indexOf('enter|') === 0) {
+    if (main) keys.reverse();
+    else if (pref.indexOf('enter|') === 0) {
       const i = keys.findIndex(k => k[0] === pref.slice(6));
       if (i > 0) keys.unshift(keys.splice(i, 1)[0]);
     }
     for (const pair of keys) {
-      if (ok()) return { ok: true, how: '页面已确认', tried };
+      if (tried.length && ok()) return { ok: true, how: '页面已确认', tried };
+      checkTarget();
       pressEnterKey(composer, pair[1]);
       tried.push(pair[0]);
       addLog('尝试发送：' + pair[0], 'info');
       await sleep(600);
       scrollChatToBottom();
       if (await waitFor(ok, 2500, 200)) return { ok: true, how: pair[0], tried, key: pair[0] };
-      dismissPopup();
-      keepText();
+      checkTarget();
+      restoreSendText();
     }
     return { ok: false, how: '', tried };
   }
 
   async function performSend(task) {
+    const target = chatPath(task.thread);
+    const main = target === MAIN_CHAT;
+    const onTarget = () => target && chatPath(location.pathname) === target;
     const checkThread = () => {
-      if (threadOfPath(location.pathname) !== threadOfPath(task.thread)) {
+      if (!onTarget()) {
         throw new Error('当前页面不是目标会话');
       }
     };
@@ -705,16 +806,41 @@
       }
     };
 
+    const findTarget = () => {
+      checkThread();
+      return findComposer(main);
+    };
     checkThread();
-    checkComposer(await waitFor(findComposer, 30000));
+    const initial = await waitFor(() => !onTarget() || findComposer(main), 30000);
+    checkThread();
+    checkComposer(initial);
 
-    const w = await waitIdle(180000, 150000);
+    const w = await waitIdle(180000, 150000, findTarget);
     if (!w.idle && !w.stalled) throw new Error('会话一直在生成中，本次跳过（5 分钟后重试）');
-    const composer = findComposer();
+    const composer = findTarget();
     checkComposer(composer);
+    const checkTarget = () => {
+      checkThread();
+      if (!composer.isConnected || (main && findComposer(true) !== composer)) {
+        throw new Error('聊天输入框已切换，本次发送已停止');
+      }
+    };
+    const checkSend = () => {
+      checkTarget();
+      if (main && composer.closest(HATCH_COMPOSER).querySelector(HATCH_APPROVALS)) {
+        throw new Error('主聊天有待确认的操作，本次发送已停止');
+      }
+      if (main && composerText(composer).trim() !== task.text.trim()) {
+        throw new Error('主聊天输入框内容已变化，本次发送已停止');
+      }
+    };
+    if (w.stalled && main) throw new Error('主聊天仍在生成，本次跳过（5 分钟后重试）');
     if (w.stalled) addLog('生成状态长时间无变化，按卡住处理，继续发送', 'warn');
 
-    const beforeBtns = new Set([...document.querySelectorAll('button,[role="button"]')]);
+    if (main && composer.closest(HATCH_COMPOSER).querySelector(HATCH_APPROVALS)) {
+      throw new Error('主聊天有待确认的操作，本次发送已停止');
+    }
+    const beforeBtns = main ? null : new Set([...document.querySelectorAll('button,[role="button"]')]);
     try {
       for (const type of ['mousedown', 'mouseup', 'click']) {
         composer.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, button: 0 }));
@@ -722,44 +848,48 @@
     } catch (_) {}
     fillComposer(composer, task.text);
     await sleep(150);
+    checkTarget();
     if (composerText(composer).trim() !== task.text.trim()) {
       fillComposer(composer, task.text);
       await sleep(150);
+      checkTarget();
     }
     if (composerText(composer).trim() !== task.text.trim()) {
       throw new Error('无法写入输入框（页面可能未就绪或输入框被禁用）');
     }
-    if (!hasReadySend(composer) && !composer.isContentEditable) {
+    const hasSend = main ? sendCandidates(composer, beforeBtns, true).length > 0 : hasReadySend(composer);
+    if (!hasSend && !composer.isContentEditable) {
       try {
         composer.focus();
         composer.setSelectionRange(0, composer.value.length);
         document.execCommand('insertText', false, task.text);
       } catch (_) {}
       await sleep(250);
+      checkTarget();
       if (!composerText(composer).trim()) fillComposer(composer, task.text);
     }
 
-    const needle = task.text.trim().slice(0, 40);
-    const baseCount = userBubbleCount();
-    const baseLast = lastUserBubbleText();
+    const needle = task.text.trim().replace(/\s+/g, ' ').slice(0, 40);
+    const before = userBubbles(main);
+    const baseLast = lastUserBubbleText(before);
     const stillMine = () => composerText(composer).trim() === task.text.trim();
     const newBubble = () => {
-      if (userBubbleCount() > baseCount) return true;
-      const last = lastUserBubbleText();
-      return !!needle && last !== baseLast && last.includes(needle);
+      const bubbles = userBubbles(main);
+      if (!main && bubbles.length > before.length) return true;
+      const last = lastUserBubbleText(bubbles);
+      return !!needle && last.replace(/\s+/g, ' ').includes(needle) && (last !== baseLast || bubbles.length > before.length);
     };
-    const wasGenerating = isGenerating();
-    const confirmed = () => newBubble() || (isGenerating() && !wasGenerating) || !composerText(composer).trim();
+    const wasGenerating = isGenerating(composer);
+    const startedGenerating = () => isGenerating(composer) && !wasGenerating;
+    const confirmed = () => onTarget() && (newBubble() || startedGenerating() ||
+      (composer.isConnected && !composerText(composer).trim()));
 
-    const res = await attemptSend(composer, task.text, beforeBtns, confirmed);
+    const res = await attemptSend(composer, task.text, beforeBtns, confirmed, checkSend, main);
     if (res.ok) {
       addLog('已发送（' + res.how + '）', 'ok');
-      try {
-        const st = readState();
-        if (res.el) st.settings.sendPref = btnKey(res.el);
-        else if (res.key) st.settings.sendPref = 'enter|' + res.key;
-        writeState(st);
-      } catch (_) {}
+      if (!main && (res.el || res.key)) {
+        saveSettings({ sendPref: res.el ? btnKey(res.el) : 'enter|' + res.key });
+      }
     } else {
       scrollChatToBottom();
       if (!(await waitFor(confirmed, 3000, 300))) {
@@ -769,7 +899,7 @@
         );
       }
     }
-    if (stillMine() && (newBubble() || (isGenerating() && !wasGenerating))) fillComposer(composer, '');
+    if (onTarget() && composer.isConnected && stillMine() && (newBubble() || startedGenerating())) fillComposer(composer, '');
   }
 
   /* ---------------- 跨标签页协调 ---------------- */
@@ -789,11 +919,13 @@
   }
 
   function otherTabMatches(thread) {
+    const target = chatPath(thread);
+    if (!target) return false;
     const tabs = readTabs();
     const t = now();
     return Object.keys(tabs).some(k =>
       k !== TAB_ID && tabs[k] && t - tabs[k].ts < 20000 &&
-      threadOfPath(tabs[k].p) === threadOfPath(thread)
+      chatPath(tabs[k].p) === target
     );
   }
 
@@ -870,9 +1002,12 @@
   }
 
   function maybeNavigate(task) {
+    const target = chatPath(task.thread);
+    if (!target) return;
+    const label = chatLabel(target);
     const st = readState();
     if (!st.settings.autoNav) {
-      warnOnce(task, `到点但当前页面不是 ${task.thread}，未开启自动跳转，暂不发送`);
+      warnOnce(task, `到点但当前页面不是 ${label}，未开启自动跳转，暂不发送`);
       return;
     }
     if (otherTabMatches(task.thread)) {
@@ -891,10 +1026,10 @@
     }
     try {
       localStorage.setItem(NAV_KEY, String(t));
-      sessionStorage.setItem(PENDING_NAV_KEY, JSON.stringify({ id: task.id, thread: task.thread, ts: t }));
+      sessionStorage.setItem(PENDING_NAV_KEY, JSON.stringify({ id: task.id, thread: target, ts: t }));
     } catch (_) {}
-    addLog(`跳转到 ${task.thread} 以发送定时消息`, 'info');
-    location.href = location.origin + task.thread;
+    addLog(`跳转到 ${label} 以发送定时消息`, 'info');
+    location.href = location.origin + target;
   }
 
   function resolvePendingNav() {
@@ -905,14 +1040,15 @@
       try { sessionStorage.removeItem(PENDING_NAV_KEY); } catch (_) {}
       return;
     }
-    if (threadOfPath(location.pathname) === threadOfPath(p.thread)) {
+    const target = chatPath(p.thread);
+    if (!target || chatPath(location.pathname) === target) {
       try { sessionStorage.removeItem(PENDING_NAV_KEY); } catch (_) {}
       return;
     }
     if (now() - p.ts < 25000) return;
     try { sessionStorage.removeItem(PENDING_NAV_KEY); } catch (_) {}
     patchTask(p.id, { nextRun: now() + 30 * 60 * 1000 });
-    addLog(`跳转后仍未进入 ${p.thread}，可能链接无效或无权限；该任务 30 分钟后再试`, 'err');
+    addLog(`跳转后仍未进入 ${chatLabel(target)}，可能链接无效或无权限；该任务 30 分钟后再试`, 'err');
     renderTasks();
   }
 
@@ -942,7 +1078,7 @@
           }
         } catch (_) {}
       }, 30000);
-      addLog(`开始发送 → ${task.thread}：${task.text.slice(0, 40)}${task.text.length > 40 ? '…' : ''}`, 'info');
+      addLog(`开始发送 → ${chatLabel(task.thread)}：${task.text.slice(0, 40)}${task.text.length > 40 ? '…' : ''}`, 'info');
 
       await Promise.race([
         performSend(task),
@@ -983,7 +1119,7 @@
       enabled,
     });
 
-    addLog(ok ? `✓ 已发送到 ${task.thread}` : `✗ 发送失败：${err}`, ok ? 'ok' : 'err');
+    addLog(ok ? `✓ 已发送到 ${chatLabel(task.thread)}` : `✗ 发送失败：${err}`, ok ? 'ok' : 'err');
     renderTasks();
   }
 
@@ -1017,25 +1153,30 @@
       return;
     }
 
-    const current = threadOfPath(location.pathname);
+    const current = chatPath(location.pathname);
     for (const task of st.tasks) {
       if (!task.enabled) continue;
       if (!task.nextRun) {
-        patchTask(task.id, { nextRun: computeNext(task, now()) });
+        const nextRun = computeNext(task, now());
+        if (nextRun) patchTask(task.id, { nextRun });
+        else if (task.schedule?.type === 'cron') {
+          patchTask(task.id, { enabled: false, lastError: 'Cron 表达式无效或没有匹配日期' });
+          renderTasks();
+        }
         continue;
       }
     }
 
     for (const task of st.tasks) {
       if (!task.enabled || !task.nextRun || now() < task.nextRun) continue;
-      if (threadOfPath(task.thread) !== current) continue;
+      if (!current || chatPath(task.thread) !== current) continue;
       await runTask(task);
       renderHint();
       return;
     }
 
     for (const task of st.tasks) {
-      if (!task.enabled || !task.nextRun || now() < task.nextRun) continue;
+      if (!task.enabled || !task.nextRun || now() < task.nextRun || !chatPath(task.thread)) continue;
       maybeNavigate(task);
       renderHint();
       return;
@@ -1233,10 +1374,16 @@
               style="color:#7dd3fc;font-size:11px;cursor:pointer;user-select:none">标题不对？点此复制诊断信息</span>
       </div>
 
-      <label>目标会话（粘贴 /thread/xxx 链接，或只填会话 ID）</label>
+      <label for="m2a-target">发送目标</label>
       <div class="m2a-row">
-        <input type="text" id="m2a-thread" class="m2a-grow" placeholder="https://muse.ai/thread/xxxxxxxx">
+        <select id="m2a-target" aria-label="发送目标">
+          <option value="side">指定旁聊</option>
+          <option value="main">主聊天</option>
+        </select>
         <button class="m2a-ghost" id="m2a-use-current">用当前</button>
+      </div>
+      <div class="m2a-row" id="m2a-field-thread">
+        <input type="text" id="m2a-thread" aria-label="旁聊链接或会话 ID" placeholder="旁聊链接或会话 ID">
       </div>
 
       <label>消息内容</label>
@@ -1248,6 +1395,7 @@
           <option value="interval">每隔</option>
           <option value="daily">每天</option>
           <option value="once">一次性</option>
+          <option value="cron">Cron</option>
         </select>
         <span id="m2a-field-interval" class="m2a-row m2a-grow" style="margin:0">
           <input type="number" id="m2a-minutes" min="1" step="1" value="30" style="width:80px">
@@ -1272,6 +1420,10 @@
             </select>
           </div>
         </div>
+      </div>
+      <div id="m2a-field-cron" style="display:none;margin-bottom:10px">
+        <label for="m2a-cron">Cron（分 时 日 月 星期，本地时间）</label>
+        <input type="text" id="m2a-cron" placeholder="0 9 * * 1-5" spellcheck="false" autocapitalize="off">
       </div>
 
       <div class="m2a-row">
@@ -1309,6 +1461,7 @@
       });
     };
 
+    const targetIn = panel.querySelector('#m2a-target');
     const threadIn = panel.querySelector('#m2a-thread');
     const textIn = panel.querySelector('#m2a-text');
     const typeIn = panel.querySelector('#m2a-type');
@@ -1318,6 +1471,7 @@
     const dateIn = panel.querySelector('#m2a-once-date');
     const hourIn = panel.querySelector('#m2a-once-hour');
     const minuteIn = panel.querySelector('#m2a-once-minute');
+    const cronIn = panel.querySelector('#m2a-cron');
     const saveBtn = panel.querySelector('#m2a-save');
     const cancelBtn = panel.querySelector('#m2a-cancel');
     const autoIn = panel.querySelector('#m2a-autonav');
@@ -1330,21 +1484,26 @@
 
     function syncFields() {
       const type = typeIn.value;
+      panel.querySelector('#m2a-field-thread').style.display = targetIn.value === 'side' ? 'flex' : 'none';
       panel.querySelector('#m2a-field-interval').style.display = type === 'interval' ? 'flex' : 'none';
       timeIn.style.display = type === 'daily' ? 'block' : 'none';
       onceFields.style.display = type === 'once' ? 'flex' : 'none';
+      panel.querySelector('#m2a-field-cron').style.display = type === 'cron' ? 'block' : 'none';
     }
-    typeIn.onchange = syncFields;
+    typeIn.onchange = targetIn.onchange = syncFields;
     syncFields();
 
     panel.querySelector('#m2a-use-current').onclick = () => {
-      const id = threadOfPath(location.pathname);
-      if (!id) return toast('当前页面不是会话页面', 'err');
-      threadIn.value = location.origin + '/thread/' + id;
+      const path = chatPath(location.pathname);
+      if (!path) return toast('当前页面不是会话页面', 'err');
+      targetIn.value = path === MAIN_CHAT ? 'main' : 'side';
+      threadIn.value = path === MAIN_CHAT ? '' : location.origin + path;
+      syncFields();
     };
 
     function resetForm() {
       editId = null;
+      targetIn.value = 'side';
       threadIn.value = '';
       textIn.value = '';
       typeIn.value = 'interval';
@@ -1353,6 +1512,7 @@
       dateIn.value = '';
       hourIn.value = '';
       minuteIn.value = '';
+      cronIn.value = '';
       syncFields();
       saveBtn.textContent = '添加定时任务';
       cancelBtn.style.display = 'none';
@@ -1362,7 +1522,7 @@
     cancelBtn.onclick = resetForm;
 
     saveBtn.onclick = () => {
-      const thread = normThread(threadIn.value);
+      const thread = targetIn.value === 'main' ? MAIN_CHAT : normThread(threadIn.value);
       const text = textIn.value.trim();
       if (!thread) return toast('请填写有效的会话链接或 ID', 'err');
       if (!text) return toast('请填写消息内容', 'err');
@@ -1374,6 +1534,9 @@
         schedule.minutes = m;
       } else if (type === 'daily') {
         schedule.time = timeIn.value || '09:00';
+      } else if (type === 'cron') {
+        schedule.expr = cronIn.value.trim().split(/\s+/).join(' ');
+        if (!parseCron(schedule.expr)) return toast('Cron 格式无效，请填写五个字段，例如 0 9 * * 1-5', 'err');
       } else {
         if (!dateIn.value || !hourIn.value || !minuteIn.value) return toast('请选择发送日期、小时和分钟', 'err');
         const local = `${dateIn.value}T${hourIn.value}:${minuteIn.value}`;
@@ -1382,23 +1545,25 @@
         if (!Number.isFinite(schedule.at) || localDateTime(at) !== local) return toast('发送日期或时间无效', 'err');
         if (schedule.at <= now()) return toast('发送时间已经过去了', 'err');
       }
+      const nextRun = computeNext({ schedule }, now());
+      if (!nextRun) return toast('Cron 表达式没有匹配的日期', 'err');
 
       const st2 = readState();
-      const onCurrent = threadOfPath(location.pathname) === threadOfPath(thread);
-      const title = onCurrent ? getThreadTitle() : '';
+      const onCurrent = chatPath(location.pathname) === thread;
+      const title = thread === MAIN_CHAT ? '主聊天' : onCurrent ? getThreadTitle() : '';
       if (editId) {
         const t = st2.tasks.find(x => x.id === editId);
         if (!t) { resetForm(); return; }
-        const sameThread = threadOfPath(t.thread) === threadOfPath(thread);
+        const sameThread = chatPath(t.thread) === thread;
         const keepManual = sameThread && !!t.titleManual;
         Object.assign(t, {
           thread, text, schedule,
           title: keepManual ? t.title : (title || (sameThread ? t.title : '')),
           titleManual: keepManual,
-          nextRun: computeNext({ schedule }, now()), retry: 0,
+          nextRun, retry: 0,
         });
         writeState(st2);
-        addLog(`已更新任务 ${thread}`, 'info');
+        addLog(`已更新任务 ${chatLabel(thread)}`, 'info');
       } else {
         st2.tasks.push({
           id: 't_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
@@ -1408,11 +1573,11 @@
           schedule,
           enabled: true,
           retry: 0,
-          nextRun: computeNext({ schedule }, now()),
+          nextRun,
           createdAt: now(),
         });
         writeState(st2);
-        addLog(`已添加任务 → ${thread}（${describe({ schedule })}）`, 'info');
+        addLog(`已添加任务 → ${chatLabel(thread)}（${describe({ schedule })}）`, 'info');
       }
       resetForm();
       renderTasks();
@@ -1450,6 +1615,10 @@
         const enabled = !task.enabled;
         const t = now();
         const nextRun = enabled ? computeNext(task, t) : task.nextRun;
+        if (enabled && task.schedule.type === 'cron' && !nextRun) {
+          btn.checked = false;
+          return toast('Cron 表达式无效或没有匹配日期，请编辑任务', 'warn');
+        }
         if (enabled && task.schedule.type === 'once' && nextRun <= t) {
           btn.checked = false;
           return toast('发送时间已经过去了，请编辑任务并选择新的时间', 'warn');
@@ -1460,16 +1629,18 @@
         if (busy) { toast('上一次发送还没结束，请稍候再试', 'warn'); return; }
         if (st3.settings.paused) return toast('当前已暂停所有任务，请先取消「暂停」', 'warn');
         patchTask(id, { enabled: true, nextRun: now(), retry: 0 });
-        addLog(`已加入立即发送队列：${task.thread}`, 'info');
+        addLog(`已加入立即发送队列：${chatLabel(task.thread)}`, 'info');
         renderTasks();
         tick();
       } else if (act === 'edit') {
         editId = id;
-        threadIn.value = location.origin + task.thread;
+        targetIn.value = task.thread === MAIN_CHAT ? 'main' : 'side';
+        threadIn.value = task.thread === MAIN_CHAT ? '' : location.origin + task.thread;
         textIn.value = task.text;
         typeIn.value = task.schedule.type || 'interval';
         minIn.value = task.schedule.minutes || '30';
         timeIn.value = task.schedule.time || '09:00';
+        cronIn.value = task.schedule.expr || '';
         const at = new Date(Number(task.schedule.at));
         const [date = '', hour = '', minute = ''] = Number.isFinite(at.getTime()) ? localDateTime(at).split(/[T:]/) : [];
         dateIn.value = date;
@@ -1548,7 +1719,7 @@
           <span class="m2a-name" data-act="rename" data-id="${esc(t.id)}"
                 title="点击修改标题">${esc(t.title || '（未获取标题）')}</span>
         </div>
-        <div class="m2a-id" title="${esc('https://muse.ai' + t.thread)}">${esc(t.thread.replace('/thread/', ''))}</div>
+        <div class="m2a-id" title="${esc('https://muse.ai' + t.thread)}">${esc(t.thread === MAIN_CHAT ? '主聊天' : t.thread.replace('/thread/', ''))}</div>
         <div class="m2a-text">${esc(t.text)}</div>
         <div class="m2a-meta">
           <span>${esc(describe(t))}</span>
@@ -1586,9 +1757,9 @@
     const el = panelEl.querySelector('#m2a-hint');
     if (!el) return;
     const st = readState();
-    const id = threadOfPath(location.pathname);
+    const path = chatPath(location.pathname);
     const parts = [];
-    parts.push(id ? `当前会话：${id}` : '当前页面不是会话页');
+    parts.push(path ? `当前会话：${chatLabel(path).replace('/thread/', '')}` : '当前页面不是会话页');
     if (st.settings.paused) parts.push('<span style="color:#fbbf24">已暂停</span>');
     else parts.push('调度运行中');
     el.innerHTML = parts.join(' · ');
@@ -1596,8 +1767,9 @@
 
   function sendDiagnostics() {
     const lines = [];
-    const vis = el => isVisible(el);
+    const vis = el => isPageControl(el);
     lines.push('URL: ' + location.href);
+    lines.push('聊天目标: ' + (chatLabel(chatPath(location.pathname)) || '无'));
     lines.push('记忆:' + (readState().settings.sendPref || '无'));
     const all = [...document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]')].filter(vis);
     lines.push('编辑区(可见): ' + all.length);
@@ -1606,7 +1778,7 @@
       let box = '';
       try { const c = el.closest('[data-testid]'); box = c ? c.getAttribute('data-testid') : ''; } catch (_) {}
       const val = el.isContentEditable ? el.innerText : el.value;
-      lines.push(`  [${i}] <${el.tagName.toLowerCase()}> ce=${el.isContentEditable} ph=${JSON.stringify(el.getAttribute('placeholder') || '')} val=${JSON.stringify(String(val || '').slice(0, 40))} rect=${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)} box=${box}`);
+      lines.push(`  [${i}] <${el.tagName.toLowerCase()}> ce=${el.isContentEditable} ph=${JSON.stringify(el.getAttribute('placeholder') || '')} len=${String(val || '').length} rect=${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)} box=${box} hatch=${!!el.closest(HATCH_COMPOSER)}`);
     });
     const cur = findComposer();
     if (cur) {
