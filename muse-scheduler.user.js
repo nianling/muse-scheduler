@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Muse 定时发信（指定会话）
 // @namespace    https://github.com/pingmike2/muse-scheduler
-// @version      1.0.4
+// @version      1.0.5
 // @description  在 muse.ai 网页端按计划把文本消息自动发送到指定会话（/thread/xxx）。纯浏览器脚本，无后端依赖，只需保持一个已登录的标签页开着。
 // @author       pingmike2
 // @match        https://muse.ai/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.0.4';
+  const VERSION = '1.0.5';
   const STATE_KEY = 'm2a_sched_state_v1';
   const TABS_KEY = 'm2a_sched_tabs';
   const NAV_KEY = 'm2a_sched_nav';
@@ -34,7 +34,6 @@
   let busySince = 0;
   let busyTaskId = null;
   let tickRunning = false;
-  let editId = null;
   let panelEl = null;
   let lastTitleScan = 0;
   const warnCache = new Map();
@@ -112,6 +111,10 @@
     if (!ts) return '—';
     const d = new Date(ts);
     return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function localDateTime(d) {
+    return `${String(d.getFullYear()).padStart(4, '0')}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   function threadOfPath(p) {
@@ -343,6 +346,10 @@
     return cs.visibility !== 'hidden' && cs.display !== 'none';
   }
 
+  function isPageControl(el) {
+    return isVisible(el) && !panelEl?.contains(el);
+  }
+
   function waitFor(fn, timeout, interval) {
     return new Promise(resolve => {
       const t0 = now();
@@ -385,7 +392,7 @@
 
   function findComposer() {
     const all = [...document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]')]
-      .filter(isVisible);
+      .filter(isPageControl);
     if (!all.length) return null;
     const boxed = all.filter(el => {
       try { return !!el.closest('[data-testid*="composer" i]'); } catch (_) { return false; }
@@ -537,7 +544,7 @@
         Math.abs((r.top + r.height / 2) - (cRect.top + cRect.height / 2));
     };
     const btns = [...document.querySelectorAll('button,[role="button"]')]
-      .filter(isVisible)
+      .filter(isPageControl)
       .sort((a, b) => dist(a) - dist(b));
     const exact = btns.find(b => /^(send|send message|发送|发送消息)$/i.test(
       (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim()
@@ -591,10 +598,10 @@
 
   function sendCandidates(composer, beforeBtns) {
     const out = [];
-    const all = [...document.querySelectorAll('button,[role="button"]')].filter(isVisible);
+    const all = [...document.querySelectorAll('button,[role="button"]')].filter(isPageControl);
     const scope = composerScope(composer);
     const inner = scope && scope.querySelectorAll
-      ? [...scope.querySelectorAll('button,[role="button"]')].filter(isVisible)
+      ? [...scope.querySelectorAll('button,[role="button"]')].filter(isPageControl)
       : [];
     const exactRe = /^(send|send message|send now|发送|发送消息)$/i;
     const labelOf = b => (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
@@ -684,19 +691,27 @@
   }
 
   async function performSend(task) {
-    if (threadOfPath(location.pathname) !== threadOfPath(task.thread)) {
-      throw new Error('当前页面不是目标会话');
-    }
-    const composer = await waitFor(findComposer, 30000);
-    if (!composer) throw new Error('未找到聊天输入框（可能未登录或页面未加载完）');
+    const checkThread = () => {
+      if (threadOfPath(location.pathname) !== threadOfPath(task.thread)) {
+        throw new Error('当前页面不是目标会话');
+      }
+    };
+    const checkComposer = composer => {
+      checkThread();
+      if (!composer) throw new Error('未找到聊天输入框（可能未登录或页面未加载完）');
+      const existing = composerText(composer).trim();
+      if (existing && existing !== task.text.trim()) {
+        throw new Error('输入框已有未发送内容，已跳过以免覆盖草稿');
+      }
+    };
 
-    const existing = composerText(composer).trim();
-    if (existing && existing !== task.text.trim()) {
-      throw new Error('输入框已有未发送内容，已跳过以免覆盖草稿');
-    }
+    checkThread();
+    checkComposer(await waitFor(findComposer, 30000));
 
     const w = await waitIdle(180000, 150000);
     if (!w.idle && !w.stalled) throw new Error('会话一直在生成中，本次跳过（5 分钟后重试）');
+    const composer = findComposer();
+    checkComposer(composer);
     if (w.stalled) addLog('生成状态长时间无变化，按卡住处理，继续发送', 'warn');
 
     const beforeBtns = new Set([...document.querySelectorAll('button,[role="button"]')]);
@@ -1038,7 +1053,7 @@
       transition:transform .2s,box-shadow .2s}
     #m2a-sched-ball:hover{transform:scale(1.08)}
     #m2a-sched-ball.dragging{cursor:grabbing;transition:none;transform:none;box-shadow:0 12px 32px rgba(37,99,235,.6)}
-    #m2a-sched-panel{position:fixed;top:20px;right:20px;z-index:999996;width:400px;max-width:calc(100vw - 40px);
+    #m2a-sched-panel{position:fixed;top:20px;right:20px;z-index:999996;width:400px;max-width:calc(100vw - 40px);box-sizing:border-box;
       max-height:calc(100vh - 40px);overflow:auto;background:linear-gradient(180deg,rgba(15,23,42,.97),rgba(8,13,26,.98));
       color:#f8fafc;border-radius:16px;padding:16px 18px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
       font-size:13px;line-height:1.45;box-shadow:0 20px 50px rgba(0,0,0,.6),0 0 0 1px rgba(96,165,250,.25);backdrop-filter:blur(16px)}
@@ -1050,13 +1065,16 @@
     #m2a-sched-panel .m2a-x{background:transparent;border:none;color:#64748b;font-size:18px;cursor:pointer;padding:0 4px;line-height:1}
     #m2a-sched-panel label{display:block;font-size:11px;color:#94a3b8;margin:0 0 5px;font-weight:500}
     #m2a-sched-panel input[type=text],#m2a-sched-panel input[type=number],#m2a-sched-panel input[type=time],
-    #m2a-sched-panel input[type=datetime-local],#m2a-sched-panel textarea,#m2a-sched-panel select{
+    #m2a-sched-panel input[type=date],#m2a-sched-panel textarea,#m2a-sched-panel select{
       width:100%;box-sizing:border-box;padding:8px 10px;background:#0b1120;border:1px solid #334155;border-radius:8px;
       color:#f1f5f9;font-size:12px;outline:none;font-family:inherit}
     #m2a-sched-panel textarea{resize:vertical;min-height:70px;line-height:1.5}
     #m2a-sched-panel .m2a-row{display:flex;gap:8px;align-items:center;margin-bottom:10px}
     #m2a-sched-panel .m2a-row>*{margin-bottom:0}
     #m2a-sched-panel .m2a-grow{flex:1;min-width:0}
+    #m2a-field-once{flex-wrap:wrap;align-items:flex-start}
+    #m2a-field-once>div{flex:1 1 148px;min-width:0}
+    #m2a-once-date{color-scheme:dark}
     #m2a-sched-panel button.m2a-btn{border:none;border-radius:9px;padding:9px 12px;font-size:12px;font-weight:600;cursor:pointer;
       background:linear-gradient(135deg,#0284c7,#2563eb);color:#fff;transition:opacity .2s}
     #m2a-sched-panel button.m2a-btn:hover{opacity:.9}
@@ -1193,6 +1211,8 @@
     if (panelEl) panelEl.remove();
     injectCss();
 
+    let editId = null;
+    const timeOptions = count => Array.from({ length: count }, (_, i) => `<option>${pad(i)}</option>`).join('');
     const st = readState();
     const panel = document.createElement('div');
     panel.id = 'm2a-sched-panel';
@@ -1234,7 +1254,24 @@
           <span style="color:#94a3b8;font-size:12px">分钟</span>
         </span>
         <input type="time" id="m2a-time" value="09:00" style="width:120px;display:none">
-        <input type="datetime-local" id="m2a-at" style="display:none">
+      </div>
+      <div class="m2a-row" id="m2a-field-once" style="display:none">
+        <div>
+          <label for="m2a-once-date">发送日期</label>
+          <input type="date" id="m2a-once-date">
+        </div>
+        <div role="group" aria-labelledby="m2a-once-time-label">
+          <label id="m2a-once-time-label">发送时间（24 小时制）</label>
+          <div class="m2a-row" style="margin:0">
+            <select id="m2a-once-hour" class="m2a-grow" aria-label="小时">
+              <option value="" disabled selected>小时</option>${timeOptions(24)}
+            </select>
+            <span aria-hidden="true">:</span>
+            <select id="m2a-once-minute" class="m2a-grow" aria-label="分钟">
+              <option value="" disabled selected>分钟</option>${timeOptions(60)}
+            </select>
+          </div>
+        </div>
       </div>
 
       <div class="m2a-row">
@@ -1277,7 +1314,10 @@
     const typeIn = panel.querySelector('#m2a-type');
     const minIn = panel.querySelector('#m2a-minutes');
     const timeIn = panel.querySelector('#m2a-time');
-    const atIn = panel.querySelector('#m2a-at');
+    const onceFields = panel.querySelector('#m2a-field-once');
+    const dateIn = panel.querySelector('#m2a-once-date');
+    const hourIn = panel.querySelector('#m2a-once-hour');
+    const minuteIn = panel.querySelector('#m2a-once-minute');
     const saveBtn = panel.querySelector('#m2a-save');
     const cancelBtn = panel.querySelector('#m2a-cancel');
     const autoIn = panel.querySelector('#m2a-autonav');
@@ -1292,7 +1332,7 @@
       const type = typeIn.value;
       panel.querySelector('#m2a-field-interval').style.display = type === 'interval' ? 'flex' : 'none';
       timeIn.style.display = type === 'daily' ? 'block' : 'none';
-      atIn.style.display = type === 'once' ? 'block' : 'none';
+      onceFields.style.display = type === 'once' ? 'flex' : 'none';
     }
     typeIn.onchange = syncFields;
     syncFields();
@@ -1309,6 +1349,10 @@
       textIn.value = '';
       typeIn.value = 'interval';
       minIn.value = '30';
+      timeIn.value = '09:00';
+      dateIn.value = '';
+      hourIn.value = '';
+      minuteIn.value = '';
       syncFields();
       saveBtn.textContent = '添加定时任务';
       cancelBtn.style.display = 'none';
@@ -1331,10 +1375,12 @@
       } else if (type === 'daily') {
         schedule.time = timeIn.value || '09:00';
       } else {
-        if (!atIn.value) return toast('请选择发送时间', 'err');
-        schedule.at = new Date(atIn.value).getTime();
-        if (!schedule.at) return toast('发送时间格式不正确', 'err');
-        if (schedule.at < now() - 60000) return toast('发送时间已经过去了', 'err');
+        if (!dateIn.value || !hourIn.value || !minuteIn.value) return toast('请选择发送日期、小时和分钟', 'err');
+        const local = `${dateIn.value}T${hourIn.value}:${minuteIn.value}`;
+        const at = new Date(local);
+        schedule.at = at.getTime();
+        if (!Number.isFinite(schedule.at) || localDateTime(at) !== local) return toast('发送日期或时间无效', 'err');
+        if (schedule.at <= now()) return toast('发送时间已经过去了', 'err');
       }
 
       const st2 = readState();
@@ -1402,16 +1448,17 @@
         else { lastTitleScan = 0; tick(); }
       } else if (act === 'toggle') {
         const enabled = !task.enabled;
-        patchTask(id, {
-          enabled,
-          retry: 0,
-          nextRun: enabled ? computeNext(task, now()) : task.nextRun,
-        });
+        const t = now();
+        const nextRun = enabled ? computeNext(task, t) : task.nextRun;
+        if (enabled && task.schedule.type === 'once' && nextRun <= t) {
+          btn.checked = false;
+          return toast('发送时间已经过去了，请编辑任务并选择新的时间', 'warn');
+        }
+        patchTask(id, { enabled, retry: 0, nextRun });
         renderTasks(); renderHint();
       } else if (act === 'run') {
         if (busy) { toast('上一次发送还没结束，请稍候再试', 'warn'); return; }
-        const s4 = readState();
-        if (s4.settings.paused) toast('当前已暂停所有任务，请先取消「暂停」', 'warn');
+        if (st3.settings.paused) return toast('当前已暂停所有任务，请先取消「暂停」', 'warn');
         patchTask(id, { enabled: true, nextRun: now(), retry: 0 });
         addLog(`已加入立即发送队列：${task.thread}`, 'info');
         renderTasks();
@@ -1421,12 +1468,13 @@
         threadIn.value = location.origin + task.thread;
         textIn.value = task.text;
         typeIn.value = task.schedule.type || 'interval';
-        if (task.schedule.minutes) minIn.value = task.schedule.minutes;
-        if (task.schedule.time) timeIn.value = task.schedule.time;
-        if (task.schedule.at) {
-          const d = new Date(task.schedule.at);
-          atIn.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-        }
+        minIn.value = task.schedule.minutes || '30';
+        timeIn.value = task.schedule.time || '09:00';
+        const at = new Date(Number(task.schedule.at));
+        const [date = '', hour = '', minute = ''] = Number.isFinite(at.getTime()) ? localDateTime(at).split(/[T:]/) : [];
+        dateIn.value = date;
+        hourIn.value = hour;
+        minuteIn.value = minute;
         syncFields();
         saveBtn.textContent = '保存修改';
         cancelBtn.style.display = 'block';
