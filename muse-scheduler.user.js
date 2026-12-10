@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Muse 定时发信（指定会话）
 // @namespace    https://github.com/pingmike2/muse-scheduler
-// @version      1.1.0
+// @version      1.2.0
 // @description  在 muse.ai 网页端按计划把文本消息自动发送到主聊天或指定旁聊。纯浏览器脚本，无后端依赖，只需保持一个已登录的标签页开着。
 // @author       pingmike2
 // @match        https://muse.ai/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const STATE_KEY = 'm2a_sched_state_v1';
   const TABS_KEY = 'm2a_sched_tabs';
   const NAV_KEY = 'm2a_sched_nav';
@@ -110,6 +110,11 @@
   }
 
   function pad(n) { return String(n).padStart(2, '0'); }
+
+  function fmtLogTime(ts) {
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
 
   function fmt(ts) {
     if (!ts) return '—';
@@ -560,20 +565,27 @@
     } catch (_) {}
   }
 
-  function userBubbles(main) {
+  function userBubbles() {
     try {
-      if (main) return [...document.querySelectorAll('[data-message-item][data-message-role="user"]')];
+      const items = [...document.querySelectorAll('[data-message-item][data-message-role="user"]')];
+      if (items.length) return items;
       return [...document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')]
         .filter(el => !/hatch-agent-bubble-bg/.test(String(el.className || '')));
     } catch (_) { return []; }
   }
 
-  function lastUserBubbleText(bubbles) {
-    for (let i = bubbles.length - 1; i >= 0; i--) {
-      const t = String(bubbles[i].innerText || '').trim();
-      if (t) return t;
-    }
-    return '';
+  function sendMessageState(bubbles, text) {
+    const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
+    const expected = normalize(text);
+    const bubble = [...bubbles].reverse().find(el => normalize(el.innerText || el.textContent).includes(expected));
+    if (!bubble) return { found: false, failed: false };
+    const statusNode = bubble.querySelector('[role="alert"], [data-pel-impression="error_content_impression"]');
+    const attrs = ['aria-label', 'title', 'data-status', 'data-state']
+      .map(name => bubble.getAttribute(name) || '').join(' ');
+    const statusText = `${bubble.innerText || bubble.textContent || ''} ${attrs} ${statusNode?.innerText || statusNode?.textContent || ''}`;
+    const content = normalize(statusText);
+    const failure = /未确认送达|未能送达|发送失败|发送未成功|failed to send|not delivered|delivery failed/i;
+    return { found: true, failed: !!statusNode || failure.test(content) };
   }
 
   function setNativeValue(el, value) {
@@ -869,16 +881,13 @@
       if (!composerText(composer).trim()) fillComposer(composer, task.text);
     }
 
-    const needle = task.text.trim().replace(/\s+/g, ' ').slice(0, 40);
-    const before = userBubbles(main);
-    const baseLast = lastUserBubbleText(before);
+    const previousBubbles = new Set(userBubbles());
+    const messageState = () => sendMessageState(
+      userBubbles().filter(bubble => !previousBubbles.has(bubble)),
+      task.text
+    );
     const stillMine = () => composerText(composer).trim() === task.text.trim();
-    const newBubble = () => {
-      const bubbles = userBubbles(main);
-      if (!main && bubbles.length > before.length) return true;
-      const last = lastUserBubbleText(bubbles);
-      return !!needle && last.replace(/\s+/g, ' ').includes(needle) && (last !== baseLast || bubbles.length > before.length);
-    };
+    const newBubble = () => messageState().found;
     const wasGenerating = isGenerating(composer);
     const startedGenerating = () => isGenerating(composer) && !wasGenerating;
     const confirmed = () => onTarget() && (newBubble() || startedGenerating() ||
@@ -886,7 +895,7 @@
 
     const res = await attemptSend(composer, task.text, beforeBtns, confirmed, checkSend, main);
     if (res.ok) {
-      addLog('已发送（' + res.how + '）', 'ok');
+      addLog('发送动作已触发（' + res.how + '），等待消息状态确认', 'info');
       if (!main && (res.el || res.key)) {
         saveSettings({ sendPref: res.el ? btnKey(res.el) : 'enter|' + res.key });
       }
@@ -899,7 +908,19 @@
         );
       }
     }
+    const finalState = await waitFor(() => {
+      const state = messageState();
+      return state.found ? state : null;
+    }, 5000, 250);
+    if (!finalState) {
+      return { status: 'uncertain', message: '页面未出现对应消息气泡，无法确认是否送达' };
+    }
+    await sleep(3000);
+    if (finalState.failed || messageState().failed) {
+      return { status: 'uncertain', message: '消息气泡显示未确认送达，未自动重发以避免重复消息' };
+    }
     if (onTarget() && composer.isConnected && stillMine() && (newBubble() || startedGenerating())) fillComposer(composer, '');
+    return { status: 'ok' };
   }
 
   /* ---------------- 跨标签页协调 ---------------- */
@@ -1058,7 +1079,8 @@
     busySince = now();
     busyTaskId = task.id;
     let keepAlive = null;
-    let ok = false;
+    let result = 'fail';
+    let uncertainMessage = '';
     let err = '';
     try {
       if (!claim(task.id)) {
@@ -1080,11 +1102,12 @@
       }, 30000);
       addLog(`开始发送 → ${chatLabel(task.thread)}：${task.text.slice(0, 40)}${task.text.length > 40 ? '…' : ''}`, 'info');
 
-      await Promise.race([
+      const sendResult = await Promise.race([
         performSend(task),
         sleep(SEND_TIMEOUT).then(() => { throw new Error('发送整体超时（6 分钟）'); }),
       ]);
-      ok = true;
+      result = sendResult.status;
+      uncertainMessage = sendResult.message || '';
     } catch (e) {
       err = (e && e.message) || String(e);
     } finally {
@@ -1096,10 +1119,10 @@
     }
 
     const t = now();
-    const retry = ok ? 0 : (task.retry || 0) + 1;
+    const retry = result !== 'fail' ? 0 : (task.retry || 0) + 1;
     let next;
     let enabled = task.enabled;
-    if (ok) {
+    if (result !== 'fail') {
       next = task.schedule.type === 'once' ? 0 : computeNext(task, t);
       if (task.schedule.type === 'once') enabled = false;
     } else if (retry >= 3) {
@@ -1112,14 +1135,20 @@
 
     patchTask(task.id, {
       lastRun: t,
-      lastResult: ok ? 'ok' : 'fail',
-      lastError: err,
+      lastResult: result,
+      lastError: result === 'uncertain' ? uncertainMessage : err,
       retry,
       nextRun: next,
       enabled,
     });
 
-    addLog(ok ? `✓ 已发送到 ${chatLabel(task.thread)}` : `✗ 发送失败：${err}`, ok ? 'ok' : 'err');
+    if (result === 'ok') {
+      addLog(`✓ 页面已确认消息，未见送达错误：${chatLabel(task.thread)}`, 'ok');
+    } else if (result === 'uncertain') {
+      addLog(`? 送达未确认：${uncertainMessage}`, 'warn');
+    } else {
+      addLog(`✗ 发送失败：${err}`, 'err');
+    }
     renderTasks();
   }
 
@@ -1711,8 +1740,8 @@
 
     box.innerHTML = st.tasks.map(t => {
       const on = !!t.enabled;
-      const stateTxt = t.lastResult === 'ok' ? '上次成功' : t.lastResult === 'fail' ? '上次失败' : '未运行';
-      const resultColor = t.lastResult === 'ok' ? '#4ade80' : t.lastResult === 'fail' ? '#f87171' : '#94a3b8';
+      const stateTxt = t.lastResult === 'ok' ? '页面确认' : t.lastResult === 'uncertain' ? '送达未确认' : t.lastResult === 'fail' ? '上次失败' : '未运行';
+      const resultColor = t.lastResult === 'ok' ? '#4ade80' : t.lastResult === 'uncertain' ? '#fbbf24' : t.lastResult === 'fail' ? '#f87171' : '#94a3b8';
       return `<div class="m2a-task${on ? '' : ' off'}">
         <div class="m2a-task-top">
           <input type="checkbox" ${on ? 'checked' : ''} data-act="toggle" data-id="${esc(t.id)}" title="启用/暂停">
@@ -1747,8 +1776,7 @@
       return;
     }
     box.innerHTML = logs.map(l => {
-      const d = new Date(l.ts);
-      return `<div class="${esc(l.type)}">${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${esc(l.msg)}</div>`;
+      return `<div class="${esc(l.type)}">${fmtLogTime(l.ts)} ${esc(l.msg)}</div>`;
     }).join('');
   }
 
