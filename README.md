@@ -50,6 +50,59 @@ muse.ai 的会话只能在网页端直接发消息，所以脚本走的是页面
 - 面板里的「复位」用于清理卡住的发送锁；「立即发送」会跳过计划直接执行一次
 - 诊断菜单：`🧪 复制发送诊断信息`（输入框/按钮结构）、`🔍 复制标题诊断信息`（会话栏结构）
 
+## GitHub Actions 与版本发布
+
+工作流定义在 [`.github/workflows/release.yml`](.github/workflows/release.yml)。GitHub 在临时 Ubuntu 环境中运行检查和发布步骤。
+
+| 操作 | 工作流执行内容 |
+| --- | --- |
+| 推送代码到 `main` | 检查 JavaScript 语法，以及 `@version` 与 `VERSION` 是否一致 |
+| 向 `main` 提交 PR | 执行相同检查 |
+| 推送 `v*` 标签 | 执行检查，同时校验标签与脚本版本一致，通过后创建正式 Release 并上传脚本 |
+| 在 Actions 页面手动运行 | 执行检查；选择版本标签运行时，还会执行发布步骤 |
+
+### 首次启用
+
+1. 将工作流和本说明提交并推送到 `main`。
+2. 打开仓库的 **Actions** 页面，查看 **Check and release** 的运行记录。展开 **Check userscript** 可以查看每一步日志。
+3. 可以选择 **Run workflow**，选择 `main` 后手动运行一次，熟悉检查过程。
+
+发布步骤使用 GitHub 自动提供的 `GITHUB_TOKEN`，工作流已通过 `contents: write` 声明发布权限。个人仓库通常可以直接运行，无需手动填写 token。仓库或组织的 Actions 策略也需要允许该工作流运行。
+
+### 发布下一个版本
+
+以下以 `1.2.1` 为例。已有的 `v1.2.0` 已发布，下次发布请使用新的版本号。
+
+1. 完成代码修改，将 `muse-scheduler.user.js` 顶部的 `@version` 和代码内的 `VERSION` 都改为 `1.2.1`。
+2. 在仓库目录执行以下命令。按本次修改添加相关文件。
+
+   ```powershell
+   node --check muse-scheduler.user.js
+   git add -- muse-scheduler.user.js
+   git commit -m "Release v1.2.1"
+   git push origin main
+   ```
+
+3. 在 Actions 页面确认本次 `main` 检查通过，然后创建并推送版本标签。
+
+   ```powershell
+   git tag -a v1.2.1 -m "Release v1.2.1"
+   git push origin refs/tags/v1.2.1
+   ```
+
+4. 在 Actions 页面打开标签触发的运行记录。**Check userscript** 和 **Publish GitHub Release** 都成功后，在 **Releases** 页面查看新版本和 `muse-scheduler.user.js` 附件。
+
+脚本可以直接安装，工作流会上传该标签对应的脚本文件。Release 标题使用标签名，说明由 GitHub 根据版本间的提交和 PR 自动生成，可以在发布后编辑补充中文说明。GitHub 还会自动提供源码 ZIP 和 TAR.GZ。
+
+工作流使用 `node --check` 检查语法。Muse 页面上的真实发送行为仍需通过浏览器验证。
+
+### 查看失败与重新运行
+
+- 在 Actions 中打开失败的运行记录，展开红色步骤查看日志。
+- 标签版本不匹配时，修正脚本版本并提交，使用对应的新标签发布。
+- 网络或上传异常恢复后，可点击 **Re-run failed jobs** 重试。工作流发现同名 Release 已存在时，会重新上传并替换其中的同名脚本附件。
+- 若出现权限错误，检查 **Settings → Actions → General** 中的 Actions 运行策略，以及运行日志中的权限提示。
+
 ## License
 
 MIT

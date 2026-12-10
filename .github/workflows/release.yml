@@ -1,0 +1,76 @@
+name: Check and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check userscript
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Check JavaScript syntax
+        run: node --check muse-scheduler.user.js
+
+      - name: Check version numbers
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const source = fs.readFileSync('muse-scheduler.user.js', 'utf8');
+          const metadataVersion = source.match(/^\/\/\s*@version\s+(\S+)/m)?.[1];
+          const runtimeVersion = source.match(/const VERSION = '([^']+)'/)?.[1];
+
+          if (!metadataVersion || metadataVersion !== runtimeVersion) {
+            throw new Error('Userscript @version and VERSION must exist and match.');
+          }
+
+          const releaseTag = process.env.RELEASE_TAG;
+          if (releaseTag && releaseTag !== `v${metadataVersion}`) {
+            throw new Error(`Tag ${releaseTag} does not match script version v${metadataVersion}.`);
+          }
+
+          console.log(`Version checks passed for ${metadataVersion}.`);
+          NODE
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Publish release and upload userscript
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" muse-scheduler.user.js --clobber
+          else
+            gh release create "$RELEASE_TAG" muse-scheduler.user.js \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --generate-notes
+          fi
