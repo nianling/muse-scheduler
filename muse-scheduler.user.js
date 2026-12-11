@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Muse 定时发信（指定会话）
 // @namespace    https://github.com/pingmike2/muse-scheduler
-// @version      1.2.0
+// @version      1.2.1
 // @description  在 muse.ai 网页端按计划把文本消息自动发送到主聊天或指定旁聊。纯浏览器脚本，无后端依赖，只需保持一个已登录的标签页开着。
 // @author       pingmike2
 // @match        https://muse.ai/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.2.0';
+  const VERSION = '1.2.1';
   const STATE_KEY = 'm2a_sched_state_v1';
   const TABS_KEY = 'm2a_sched_tabs';
   const NAV_KEY = 'm2a_sched_nav';
@@ -477,9 +477,10 @@
 
   /* ---------------- 页面操作 ---------------- */
 
-  function findComposer(main = chatPath(location.pathname) === MAIN_CHAT) {
+  function findComposer(main = chatPath(location.pathname) === MAIN_CHAT, includeDisabled = false) {
     const all = [...document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]')]
-      .filter(el => isPageControl(el) && !el.disabled && !el.readOnly && el.getAttribute('aria-disabled') !== 'true');
+      .filter(el => isPageControl(el) && (includeDisabled ||
+        (!el.disabled && !el.readOnly && el.getAttribute('aria-disabled') !== 'true')));
     if (!all.length) return null;
     const hatch = main ? all.filter(el => (el.tagName === 'TEXTAREA' || el.isContentEditable) && el.closest(HATCH_COMPOSER)) : [];
     if (main && new Set(hatch.map(el => el.closest(HATCH_COMPOSER))).size !== 1) return null;
@@ -512,7 +513,7 @@
   function composerHasDraft() {
     const composers = chatPath(location.pathname) === MAIN_CHAT
       ? [...document.querySelectorAll(`${HATCH_COMPOSER} textarea, ${HATCH_COMPOSER} [contenteditable="true"]`)].filter(isPageControl)
-      : [findComposer(false)];
+      : [findComposer(false, true)];
     return composers.some(el => composerText(el).trim());
   }
 
@@ -803,6 +804,7 @@
   async function performSend(task) {
     const target = chatPath(task.thread);
     const main = target === MAIN_CHAT;
+    const missingComposer = '未找到聊天输入框（可能未登录或页面未加载完）';
     const onTarget = () => target && chatPath(location.pathname) === target;
     const checkThread = () => {
       if (!onTarget()) {
@@ -811,7 +813,7 @@
     };
     const checkComposer = composer => {
       checkThread();
-      if (!composer) throw new Error('未找到聊天输入框（可能未登录或页面未加载完）');
+      if (!composer) throw new Error(missingComposer);
       const existing = composerText(composer).trim();
       if (existing && existing !== task.text.trim()) {
         throw new Error('输入框已有未发送内容，已跳过以免覆盖草稿');
@@ -825,6 +827,7 @@
     checkThread();
     const initial = await waitFor(() => !onTarget() || findComposer(main), 30000);
     checkThread();
+    if (!initial) return { status: 'no-composer', message: missingComposer };
     checkComposer(initial);
 
     const w = await waitIdle(180000, 150000, findTarget);
@@ -1073,6 +1076,28 @@
     renderTasks();
   }
 
+  function reloadForMissingComposer(task) {
+    const state = readState();
+    const current = state.tasks.find(item => item.id === task.id);
+    const target = chatPath(task.thread);
+    if (state.settings.paused || !current?.enabled || current.nextRun !== task.nextRun ||
+        current.composerReloadFor === task.nextRun || !target ||
+        chatPath(current.thread) !== target || chatPath(location.pathname) !== target) {
+      return false;
+    }
+    if (composerHasDraft() || panelHasDraft() || isGenerating()) return false;
+
+    // Keep the due time so the scheduler can resume the same attempt after reload.
+    current.composerReloadFor = task.nextRun;
+    writeState(state);
+    const saved = readState().tasks.find(item => item.id === task.id);
+    if (saved?.composerReloadFor !== task.nextRun) return false;
+
+    addLog(`未找到聊天输入框，正在刷新 ${chatLabel(current.thread)}，加载后继续本次发送`, 'warn');
+    location.reload();
+    return true;
+  }
+
   async function runTask(task) {
     if (busy) return;
     busy = true;
@@ -1091,6 +1116,10 @@
         warnOnce(task, '跳过：发送锁被其他标签页抢占', 60000);
         return;
       }
+      const state = readState();
+      const scheduled = state.tasks.find(item => item.id === task.id);
+      if (state.settings.paused || !scheduled?.enabled || scheduled.nextRun !== task.nextRun) return;
+      task = scheduled;
       keepAlive = setInterval(() => {
         try {
           const key = LOCK_PREFIX + task.id;
@@ -1106,6 +1135,10 @@
         performSend(task),
         sleep(SEND_TIMEOUT).then(() => { throw new Error('发送整体超时（6 分钟）'); }),
       ]);
+      if (sendResult.status === 'no-composer') {
+        if (reloadForMissingComposer(task)) return;
+        throw new Error(sendResult.message);
+      }
       result = sendResult.status;
       uncertainMessage = sendResult.message || '';
     } catch (e) {
@@ -1118,8 +1151,13 @@
       busyTaskId = null;
     }
 
+    const current = readState().tasks.find(item => item.id === task.id);
+    if (!current?.enabled || current.nextRun !== task.nextRun) return;
+
     const t = now();
-    const retry = result !== 'fail' ? 0 : (task.retry || 0) + 1;
+    const previousRetry = task.retry === 1 || task.retry === 2 ? task.retry : 0;
+    const retry = result !== 'fail' ? 0 : previousRetry + 1;
+    const willRetry = retry > 0 && retry < 3;
     let next;
     let enabled = task.enabled;
     if (result !== 'fail') {
@@ -1137,7 +1175,8 @@
       lastRun: t,
       lastResult: result,
       lastError: result === 'uncertain' ? uncertainMessage : err,
-      retry,
+      retry: willRetry ? retry : 0,
+      composerReloadFor: willRetry && task.composerReloadFor === task.nextRun ? next : 0,
       nextRun: next,
       enabled,
     });
