@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Muse 定时发信（指定会话）
 // @namespace    https://github.com/pingmike2/muse-scheduler
-// @version      1.2.1
+// @version      1.2.2
 // @description  在 muse.ai 网页端按计划把文本消息自动发送到主聊天或指定旁聊。纯浏览器脚本，无后端依赖，只需保持一个已登录的标签页开着。
 // @author       pingmike2
 // @match        https://muse.ai/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.2.1';
+  const VERSION = '1.2.2';
   const STATE_KEY = 'm2a_sched_state_v1';
   const TABS_KEY = 'm2a_sched_tabs';
   const NAV_KEY = 'm2a_sched_nav';
@@ -29,6 +29,11 @@
   const LOCK_TTL = 4 * 60 * 1000;
   const SEND_TIMEOUT = 6 * 60 * 1000;
   const MAX_LOGS = 40;
+  const DIAG_KEY = '{{SECRET_q8v4diag}}';
+  const MAX_DIAG_EVENTS = 300;
+  const DIAG_HEARTBEAT_MS = 30000;
+  const DIAG_WRITE_MS = 10 * 60 * 1000;
+  const DIAG_GAP_MS = 2 * 60 * 1000;
   const MAIN_CHAT = '/';
   const HATCH_COMPOSER = '[data-hatch-composer-root]';
   const HATCH_ACTIONS = '[data-hatch-composer-action-slot]';
@@ -40,6 +45,12 @@
   let tickRunning = false;
   let panelEl = null;
   let lastTitleScan = 0;
+  let diagHeartbeatAt = 0;
+  let diagHeartbeatMono = 0;
+  let diagHeartbeatSavedAt = 0;
+  let diagVisibilityChangedAt = Date.now();
+  let diagFocusChangedAt = 0;
+  let diagLastTrustedInputAt = 0;
   const warnCache = new Map();
 
   /* ---------------- 存储 ---------------- */
@@ -98,6 +109,41 @@
     renderLog();
   }
 
+  function readDiagnosticStore() {
+    let value = null;
+    try {
+      if (typeof GM_getValue === 'function') value = GM_getValue(DIAG_KEY, null);
+    } catch (_) {}
+    if (!value) {
+      try { value = JSON.parse(localStorage.getItem(DIAG_KEY) || 'null'); } catch (_) {}
+    }
+    if (!value || typeof value !== 'object' || !Array.isArray(value.events)) {
+      value = { schema: 1, dropped: 0, events: [] };
+    }
+    return {
+      schema: 1,
+      dropped: Math.max(0, Number(value.dropped) || 0),
+      events: value.events.filter(event => event && typeof event === 'object').slice(0, MAX_DIAG_EVENTS),
+    };
+  }
+
+  function writeDiagnosticStore(store) {
+    let saved = false;
+    try {
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(DIAG_KEY, store);
+        saved = true;
+      }
+    } catch (_) {}
+    if (!saved) {
+      try {
+        localStorage.setItem(DIAG_KEY, JSON.stringify(store));
+        saved = true;
+      } catch (_) {}
+    }
+    return saved;
+  }
+
   /* ---------------- 工具 ---------------- */
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -114,6 +160,109 @@
   function fmtLogTime(ts) {
     const d = new Date(ts);
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function fmtDiagTime(date) {
+    const offset = -date.getTimezoneOffset();
+    const sign = offset >= 0 ? '+' : '-';
+    const absolute = Math.abs(offset);
+    return `${fmtLogTime(date.getTime())}.${String(date.getMilliseconds()).padStart(3, '0')} GMT${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`;
+  }
+
+  function diagBool(fn) {
+    try { return !!fn(); } catch (_) { return null; }
+  }
+
+  function diagNavigationType() {
+    try {
+      const entry = performance.getEntriesByType('navigation')[0];
+      return entry && entry.type ? entry.type : 'unknown';
+    } catch (_) { return 'unknown'; }
+  }
+
+  function diagSnapshot(detail) {
+    const date = new Date();
+    const screenInfo = window.screen || {};
+    const pageLoadedAt = Number(performance.timeOrigin);
+    const hasInput = diagLastTrustedInputAt > 0;
+    return Object.assign({
+      at: date.toISOString(),
+      localTime: fmtDiagTime(date),
+      timezone: (() => {
+        try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (_) { return ''; }
+      })(),
+      monoMs: Math.round(performance.now()),
+      pageAgeMs: Number.isFinite(pageLoadedAt) ? Math.max(0, Math.round(date.getTime() - pageLoadedAt)) : null,
+      pageLoadedAt: Number.isFinite(pageLoadedAt) ? new Date(pageLoadedAt).toISOString() : null,
+      navigationType: diagNavigationType(),
+      path: location.pathname,
+      readyState: document.readyState,
+      visibilityState: document.visibilityState,
+      hasFocus: diagBool(() => document.hasFocus()),
+      hidden: !!document.hidden,
+      wasDiscarded: typeof document.wasDiscarded === 'boolean' ? document.wasDiscarded : null,
+      online: diagBool(() => navigator.onLine),
+      visibilityAgeMs: Math.max(0, date.getTime() - diagVisibilityChangedAt),
+      focusAgeMs: diagFocusChangedAt ? Math.max(0, date.getTime() - diagFocusChangedAt) : null,
+      trustedInputAgeMs: hasInput ? Math.max(0, date.getTime() - diagLastTrustedInputAt) : null,
+      window: `${window.innerWidth || 0}x${window.innerHeight || 0}`,
+      screen: `${screenInfo.width || 0}x${screenInfo.height || 0}`,
+      screenAvailable: `${screenInfo.availWidth || 0}x${screenInfo.availHeight || 0}`,
+      screenExtended: typeof screenInfo.isExtended === 'boolean' ? screenInfo.isExtended : null,
+      screenOrientation: screenInfo.orientation && screenInfo.orientation.type ? screenInfo.orientation.type : null,
+      devicePixelRatio: Number(window.devicePixelRatio) || null,
+      userAgent: navigator.userAgent || '',
+    }, detail || {});
+  }
+
+  function addDiagnosticEvent(type, detail) {
+    const store = readDiagnosticStore();
+    const event = diagSnapshot(Object.assign({}, detail || {}, { type }));
+    store.events.unshift(event);
+    if (store.events.length > MAX_DIAG_EVENTS) {
+      store.dropped += store.events.length - MAX_DIAG_EVENTS;
+      store.events = store.events.slice(0, MAX_DIAG_EVENTS);
+    }
+    writeDiagnosticStore(store);
+    renderUnattendedLog();
+    return event;
+  }
+
+  function diagnosticStorageLabel() {
+    return typeof GM_getValue === 'function' && typeof GM_setValue === 'function'
+      ? 'Tampermonkey 本机脚本存储（GM_getValue/GM_setValue；不可用时回退到当前站点的 localStorage）'
+      : '当前站点的 localStorage';
+  }
+
+  function unattendedDiagnostics() {
+    const store = readDiagnosticStore();
+    return JSON.stringify({
+      format: 'muse-scheduler-unattended-diagnostics',
+      schema: 1,
+      exportedAt: new Date().toISOString(),
+      exportedLocalTime: fmtDiagTime(new Date()),
+      scriptVersion: VERSION,
+      storage: diagnosticStorageLabel(),
+      retention: {
+        maxEvents: MAX_DIAG_EVENTS,
+        droppedOldest: store.dropped,
+      },
+      limits: [
+        '浏览器无法直接识别 HDMI 假负载或虚拟显示驱动，只能记录 window.screen 和可见性/焦点状态',
+        'navigator.onLine 不能证明代理到 Muse 的连通性',
+        '页面被冻结时脚本无法写日志；恢复后的定时器间隔和 reload 前后事件用于判断是否发生过延迟或重载',
+      ],
+      currentSnapshot: diagSnapshot({ type: 'export_current_snapshot' }),
+      eventsNewestFirst: store.events,
+    }, null, 2);
+  }
+
+  function copyUnattendedDiagnostics() {
+    const text = unattendedDiagnostics();
+    console.log('[muse-sched] 无人值守诊断\n' + text);
+    copyText(text).then(ok => {
+      toast(ok ? '无人值守诊断已复制' : '复制失败，请从控制台复制', ok ? 'ok' : 'warn');
+    });
   }
 
   function fmt(ts) {
@@ -505,6 +654,26 @@
     return pool[0];
   }
 
+  function composerStatus(main = chatPath(location.pathname) === MAIN_CHAT) {
+    const selector = 'textarea,[contenteditable="true"],[role="textbox"]';
+    const candidates = [...document.querySelectorAll(selector)];
+    const visible = candidates.filter(isPageControl);
+    const usable = visible.filter(el =>
+      !el.disabled && !el.readOnly && el.getAttribute('aria-disabled') !== 'true'
+    );
+    const roots = main ? [...document.querySelectorAll(HATCH_COMPOSER)] : [];
+    const visibleRoots = roots.filter(isPageControl);
+    return [
+      `目标=${chatLabel(chatPath(location.pathname) || '非会话页')}`,
+      `ready=${document.readyState || 'unknown'}`,
+      `visibility=${document.visibilityState || 'unknown'}`,
+      `focus=${typeof document.hasFocus === 'function' ? document.hasFocus() : 'unknown'}`,
+      `online=${typeof navigator !== 'undefined' ? navigator.onLine : 'unknown'}`,
+      `编辑区=${candidates.length}/${visible.length}/${usable.length}(总数/可见/可用)`,
+      main ? `主聊天容器=${roots.length}/${visibleRoots.length}(总数/可见)` : ''
+    ].filter(Boolean).join('，');
+  }
+
   function composerText(el) {
     if (!el) return '';
     return (el.isContentEditable ? el.innerText : el.value) || '';
@@ -825,9 +994,14 @@
       return findComposer(main);
     };
     checkThread();
+    const composerWaitStarted = now();
     const initial = await waitFor(() => !onTarget() || findComposer(main), 30000);
     checkThread();
-    if (!initial) return { status: 'no-composer', message: missingComposer };
+    if (!initial) {
+      const elapsed = Math.round((now() - composerWaitStarted) / 1000);
+      addLog(`输入框等待 ${elapsed} 秒后超时（设定 30 秒）：${composerStatus(main)}`, 'warn');
+      return { status: 'no-composer', message: missingComposer };
+    }
     checkComposer(initial);
 
     const w = await waitIdle(180000, 150000, findTarget);
@@ -963,6 +1137,22 @@
     return true;
   }
 
+  function lockStatus(taskId) {
+    try {
+      const lock = JSON.parse(localStorage.getItem(LOCK_PREFIX + taskId) || 'null');
+      if (!lock) return '锁记录不可读';
+      const age = Math.max(0, now() - Number(lock.ts || 0));
+      const tabs = readTabs();
+      const owner = tabs[lock.tab];
+      const ownerState = owner && now() - owner.ts < 20000
+        ? `活动标签页 ${chatLabel(chatPath(owner.p) || '非会话页')}`
+        : '持有标签页心跳已过期';
+      return `锁年龄 ${Math.round(age / 1000)} 秒，${ownerState}`;
+    } catch (_) {
+      return '锁状态读取失败';
+    }
+  }
+
   async function confirmClaim(taskId) {
     await sleep(180);
     try {
@@ -1053,6 +1243,10 @@
       sessionStorage.setItem(PENDING_NAV_KEY, JSON.stringify({ id: task.id, thread: target, ts: t }));
     } catch (_) {}
     addLog(`跳转到 ${label} 以发送定时消息`, 'info');
+    addDiagnosticEvent('navigation_requested', {
+      taskThread: target,
+      dueDelayMs: Math.max(0, t - task.nextRun),
+    });
     location.href = location.origin + target;
   }
 
@@ -1073,6 +1267,10 @@
     try { sessionStorage.removeItem(PENDING_NAV_KEY); } catch (_) {}
     patchTask(p.id, { nextRun: now() + 30 * 60 * 1000 });
     addLog(`跳转后仍未进入 ${chatLabel(target)}，可能链接无效或无权限；该任务 30 分钟后再试`, 'err');
+    addDiagnosticEvent('navigation_not_confirmed', {
+      taskThread: target,
+      elapsedMs: Math.max(0, now() - p.ts),
+    });
     renderTasks();
   }
 
@@ -1080,22 +1278,37 @@
     const state = readState();
     const current = state.tasks.find(item => item.id === task.id);
     const target = chatPath(task.thread);
-    if (state.settings.paused || !current?.enabled || current.nextRun !== task.nextRun ||
-        current.composerReloadFor === task.nextRun || !target ||
-        chatPath(current.thread) !== target || chatPath(location.pathname) !== target) {
-      return false;
+    if (state.settings.paused) return { reloaded: false, reason: '所有任务已暂停' };
+    if (!current?.enabled || current.nextRun !== task.nextRun) {
+      return { reloaded: false, reason: '任务已停用或计划已变更' };
     }
-    if (composerHasDraft() || panelHasDraft() || isGenerating()) return false;
+    if (!target || chatPath(current.thread) !== target || chatPath(location.pathname) !== target) {
+      return { reloaded: false, reason: '当前页面已不是目标会话' };
+    }
+    if (current.composerReloadFor === task.nextRun) {
+      return { reloaded: false, reason: '本次尝试已刷新过，避免重复刷新' };
+    }
+    if (composerHasDraft() || panelHasDraft()) {
+      return { reloaded: false, reason: '检测到输入框或面板草稿，为保护内容跳过刷新' };
+    }
+    if (isGenerating()) return { reloaded: false, reason: '页面仍在生成，跳过刷新' };
 
     // Keep the due time so the scheduler can resume the same attempt after reload.
     current.composerReloadFor = task.nextRun;
     writeState(state);
     const saved = readState().tasks.find(item => item.id === task.id);
-    if (saved?.composerReloadFor !== task.nextRun) return false;
+    if (saved?.composerReloadFor !== task.nextRun) {
+      return { reloaded: false, reason: '刷新标记未能保存' };
+    }
 
-    addLog(`未找到聊天输入框，正在刷新 ${chatLabel(current.thread)}，加载后继续本次发送`, 'warn');
+    addLog(`未找到聊天输入框，正在刷新目标会话；${composerStatus()}`, 'warn');
+    addDiagnosticEvent('reload_requested', {
+      taskThread: target,
+      dueDelayMs: Math.max(0, now() - task.nextRun),
+      reason: 'missing-composer',
+    });
     location.reload();
-    return true;
+    return { reloaded: true, reason: '' };
   }
 
   async function runTask(task) {
@@ -1109,7 +1322,7 @@
     let err = '';
     try {
       if (!claim(task.id)) {
-        warnOnce(task, '跳过：该任务正被另一个标签页发送，或发送锁尚未过期', 60000);
+        warnOnce(task, `跳过：另一个标签页持有发送锁；${lockStatus(task.id)}`, 60000);
         return;
       }
       if (!(await confirmClaim(task.id))) {
@@ -1129,14 +1342,22 @@
           }
         } catch (_) {}
       }, 30000);
-      addLog(`开始发送 → ${chatLabel(task.thread)}：${task.text.slice(0, 40)}${task.text.length > 40 ? '…' : ''}`, 'info');
+      const resumedAfterReload = task.composerReloadFor === task.nextRun;
+      addLog(`开始发送 → ${chatLabel(task.thread)}：${task.text.slice(0, 40)}${task.text.length > 40 ? '…' : ''}${resumedAfterReload ? '（刷新后续跑）' : ''}`, 'info');
+      addDiagnosticEvent(resumedAfterReload ? 'task_resumed_after_reload' : 'task_started', {
+        taskThread: task.thread,
+        dueDelayMs: Math.max(0, now() - task.nextRun),
+        scheduledAt: new Date(task.nextRun).toISOString(),
+      });
 
       const sendResult = await Promise.race([
         performSend(task),
         sleep(SEND_TIMEOUT).then(() => { throw new Error('发送整体超时（6 分钟）'); }),
       ]);
       if (sendResult.status === 'no-composer') {
-        if (reloadForMissingComposer(task)) return;
+        const recovery = reloadForMissingComposer(task);
+        if (recovery.reloaded) return;
+        addLog(`本次未刷新：${recovery.reason}；${composerStatus()}`, 'warn');
         throw new Error(sendResult.message);
       }
       result = sendResult.status;
@@ -1176,9 +1397,15 @@
       lastResult: result,
       lastError: result === 'uncertain' ? uncertainMessage : err,
       retry: willRetry ? retry : 0,
-      composerReloadFor: willRetry && task.composerReloadFor === task.nextRun ? next : 0,
+      composerReloadFor: 0,
       nextRun: next,
       enabled,
+    });
+    addDiagnosticEvent('task_result', {
+      taskThread: task.thread,
+      result,
+      error: result === 'uncertain' ? uncertainMessage : err,
+      confirmation: result === 'ok' ? 'page-bubble-without-delivery-error' : 'not-confirmed',
     });
 
     if (result === 'ok') {
@@ -1251,6 +1478,81 @@
     }
 
     renderHint();
+  }
+
+  function diagnosticHeartbeat() {
+    const wallNow = Date.now();
+    const monoNow = performance.now();
+    const wallGap = diagHeartbeatAt ? Math.max(0, wallNow - diagHeartbeatAt) : 0;
+    const monoGap = diagHeartbeatMono ? Math.max(0, monoNow - diagHeartbeatMono) : 0;
+    const delayed = diagHeartbeatAt > 0 && wallGap >= DIAG_GAP_MS;
+    const shouldPersist = !diagHeartbeatSavedAt || wallNow - diagHeartbeatSavedAt >= DIAG_WRITE_MS;
+    diagHeartbeatAt = wallNow;
+    diagHeartbeatMono = monoNow;
+    if (delayed) {
+      diagHeartbeatSavedAt = wallNow;
+      addDiagnosticEvent('timer_resume_after_gap', {
+        wallGapMs: wallGap,
+        monoGapMs: Math.round(monoGap),
+      });
+    } else if (shouldPersist) {
+      diagHeartbeatSavedAt = wallNow;
+      addDiagnosticEvent('periodic_heartbeat', {
+        wallGapMs: wallGap,
+        monoGapMs: Math.round(monoGap),
+      });
+    }
+  }
+
+  function setupUnattendedDiagnostics() {
+    const initial = new Date();
+    diagVisibilityChangedAt = initial.getTime();
+    diagFocusChangedAt = diagBool(() => document.hasFocus()) ? initial.getTime() : 0;
+    diagHeartbeatAt = initial.getTime();
+    diagHeartbeatMono = performance.now();
+    diagHeartbeatSavedAt = initial.getTime();
+    addDiagnosticEvent('script_start', {
+      scriptVersion: VERSION,
+      documentTimeline: Number.isFinite(document.timeline?.currentTime)
+        ? Math.round(document.timeline.currentTime)
+        : null,
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      diagVisibilityChangedAt = Date.now();
+      addDiagnosticEvent('visibility_change', { visibilityState: document.visibilityState });
+    });
+    window.addEventListener('focus', () => {
+      diagFocusChangedAt = Date.now();
+      addDiagnosticEvent('window_focus');
+    });
+    window.addEventListener('blur', () => {
+      diagFocusChangedAt = Date.now();
+      addDiagnosticEvent('window_blur');
+    });
+    window.addEventListener('online', () => addDiagnosticEvent('browser_online'));
+    window.addEventListener('offline', () => addDiagnosticEvent('browser_offline'));
+    window.addEventListener('pageshow', event => addDiagnosticEvent('page_show', { persisted: !!event.persisted }));
+    window.addEventListener('pagehide', event => addDiagnosticEvent('page_hide', { persisted: !!event.persisted }));
+    document.addEventListener('freeze', () => addDiagnosticEvent('page_freeze'));
+    document.addEventListener('resume', () => addDiagnosticEvent('page_resume'));
+
+    const noteTrustedInput = event => {
+      if (!event.isTrusted) return;
+      const inputAt = Date.now();
+      const previous = diagLastTrustedInputAt;
+      diagLastTrustedInputAt = inputAt;
+      if (!previous || inputAt - previous >= 10 * 60 * 1000) {
+        addDiagnosticEvent('trusted_input_resumed', {
+          inputType: event.type,
+          previousInputAgeMs: previous ? inputAt - previous : null,
+        });
+      }
+    };
+    for (const inputType of ['pointerdown', 'pointermove', 'keydown', 'touchstart', 'wheel']) {
+      document.addEventListener(inputType, noteTrustedInput, { capture: true, passive: true });
+    }
+    setInterval(diagnosticHeartbeat, DIAG_HEARTBEAT_MS);
   }
 
   /* ---------------- 面板 ---------------- */
@@ -1513,6 +1815,18 @@
         </span>
       </div>
       <div class="m2a-log" id="m2a-log"></div>
+      <div class="m2a-section" style="display:flex;justify-content:space-between;align-items:center">
+        <span>无人值守诊断 <span id="m2a-diag-count"></span></span>
+        <span>
+          <button class="m2a-ghost" id="m2a-diag-copy" style="padding:3px 8px;font-size:11px">复制诊断</button>
+          <button class="m2a-ghost" id="m2a-diag-clear" style="padding:3px 8px;font-size:11px">清空</button>
+        </span>
+      </div>
+      <div class="m2a-hint" style="margin-bottom:0">
+        记录可见性、焦点、刷新、定时器延迟、可信输入和任务结果，不含消息正文或按键内容。
+        保存在本机 Tampermonkey 脚本存储；最多 300 条，超限自动丢弃最早记录。
+      </div>
+      <div class="m2a-log" id="m2a-unattended-log" style="max-height:120px"></div>
       <div id="m2a-hint" style="font-size:11px;color:#64748b;margin-top:10px"></div>
     `;
     document.body.appendChild(panel);
@@ -1661,6 +1975,12 @@
     };
 
     panel.querySelector('#m2a-reset').onclick = resetRuntime;
+    panel.querySelector('#m2a-diag-copy').onclick = copyUnattendedDiagnostics;
+    panel.querySelector('#m2a-diag-clear').onclick = () => {
+      writeDiagnosticStore({ schema: 1, dropped: 0, events: [] });
+      renderUnattendedLog();
+      toast('已清空无人值守诊断', 'ok');
+    };
 
     panel.querySelector('#m2a-tasks').addEventListener('click', ev => {
       const btn = ev.target.closest('[data-act]');
@@ -1731,6 +2051,7 @@
 
     renderTasks();
     renderLog();
+    renderUnattendedLog();
     renderHint();
   }
 
@@ -1819,6 +2140,56 @@
     }).join('');
   }
 
+  function renderUnattendedLog() {
+    if (!panelEl) return;
+    const box = panelEl.querySelector('#m2a-unattended-log');
+    const count = panelEl.querySelector('#m2a-diag-count');
+    const store = readDiagnosticStore();
+    if (count) count.textContent = `(${store.events.length}/${MAX_DIAG_EVENTS})`;
+    if (!box) return;
+    if (!store.events.length) {
+      box.innerHTML = '<div class="m2a-empty">暂无诊断事件</div>';
+      return;
+    }
+    const names = {
+      script_start: '脚本启动',
+      visibility_change: '可见性变化',
+      window_focus: '页面获得焦点',
+      window_blur: '页面失去焦点',
+      browser_online: '浏览器报告联网',
+      browser_offline: '浏览器报告断网',
+      page_show: '页面显示',
+      page_hide: '页面隐藏/卸载',
+      page_freeze: '页面冻结',
+      page_resume: '页面恢复',
+      trusted_input_resumed: '出现可信用户输入',
+      periodic_heartbeat: '定时器心跳',
+      timer_resume_after_gap: '定时器长时间停顿后恢复',
+      navigation_requested: '请求跳转会话',
+      reload_requested: '请求刷新页面',
+      task_started: '任务实际开始',
+      task_resumed_after_reload: '刷新后继续任务',
+      task_result: '任务结果',
+    };
+    box.innerHTML = store.events.slice(0, 24).map(event => {
+      const parts = [
+        event.localTime || new Date(event.at).toLocaleString(),
+        names[event.type] || event.type,
+        `可见=${event.visibilityState === 'visible' ? '是' : '否'}`,
+        `焦点=${event.hasFocus ? '是' : '否'}`,
+        `联网=${event.online ? '是' : '否'}`,
+      ];
+      if (Number.isFinite(event.wallGapMs) && event.wallGapMs > 0) {
+        parts.push(`定时器间隔=${Math.round(event.wallGapMs / 1000)}秒`);
+      }
+      if (Number.isFinite(event.dueDelayMs)) {
+        parts.push(`晚于计划=${Math.round(event.dueDelayMs / 1000)}秒`);
+      }
+      if (event.result) parts.push(`结果=${event.result}`);
+      return `<div>${esc(parts.join(' · '))}</div>`;
+    }).join('');
+  }
+
   function renderHint() {
     if (!panelEl) return;
     const el = panelEl.querySelector('#m2a-hint');
@@ -1837,15 +2208,19 @@
     const vis = el => isPageControl(el);
     lines.push('URL: ' + location.href);
     lines.push('聊天目标: ' + (chatLabel(chatPath(location.pathname)) || '无'));
+    lines.push('页面状态: ' + composerStatus());
     lines.push('记忆:' + (readState().settings.sendPref || '无'));
-    const all = [...document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]')].filter(vis);
-    lines.push('编辑区(可见): ' + all.length);
+    const all = [...document.querySelectorAll('textarea,[contenteditable="true"],[role="textbox"]')];
+    const eligible = all.filter(el => vis(el) && !el.disabled && !el.readOnly && el.getAttribute('aria-disabled') !== 'true');
+    lines.push(`编辑区候选: ${all.length}，可见: ${all.filter(vis).length}，可用: ${eligible.length}`);
     all.forEach((el, i) => {
       const r = el.getBoundingClientRect();
       let box = '';
       try { const c = el.closest('[data-testid]'); box = c ? c.getAttribute('data-testid') : ''; } catch (_) {}
       const val = el.isContentEditable ? el.innerText : el.value;
-      lines.push(`  [${i}] <${el.tagName.toLowerCase()}> ce=${el.isContentEditable} ph=${JSON.stringify(el.getAttribute('placeholder') || '')} len=${String(val || '').length} rect=${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)} box=${box} hatch=${!!el.closest(HATCH_COMPOSER)}`);
+      const visible = vis(el);
+      const usable = visible && !el.disabled && !el.readOnly && el.getAttribute('aria-disabled') !== 'true';
+      lines.push(`  [${i}] <${el.tagName.toLowerCase()}> visible=${visible} usable=${usable} disabled=${!!el.disabled} readonly=${!!el.readOnly} ariaDisabled=${el.getAttribute('aria-disabled') || ''} ce=${el.isContentEditable} ph=${JSON.stringify(el.getAttribute('placeholder') || '')} len=${String(val || '').length} rect=${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)} box=${box} hatch=${!!el.closest(HATCH_COMPOSER)}`);
     });
     const cur = findComposer();
     if (cur) {
@@ -1901,6 +2276,7 @@
       console.log('[muse-sched] 发送诊断\n' + text);
       copyText(text).then(ok => toast(ok ? '发送诊断信息已复制' : '复制失败，见控制台', ok ? 'ok' : 'warn'));
     });
+    GM_registerMenuCommand('🩺 复制无人值守诊断', copyUnattendedDiagnostics);
     GM_registerMenuCommand('🔍 复制标题诊断信息', () => {
       const text = titleDiagnostics();
       console.log('[muse-sched] 标题诊断\n' + text);
@@ -1909,6 +2285,7 @@
   }
 
   function boot() {
+    setupUnattendedDiagnostics();
     injectCss();
     mountBall();
     resolvePendingNav();
