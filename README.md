@@ -12,7 +12,8 @@ muse.ai 的会话只能在网页端直接发消息，所以脚本走的是页面
 - 任务列表显示会话标题 + 会话 ID，标题自动从左侧会话栏抓取，点击标题可手动修改
 - 多标签页互斥：同一个任务同一时间只在一个标签页里执行
 - 发送前校验当前页面、跳过进行中的生成、不覆盖已有草稿
-- 发送后按本次新出现的消息气泡和页面错误提示判断；输入框清空或生成开始不单独算成功
+- 发送后按本次新出现的消息气泡和页面错误提示判断；输入框清空、生成开始或仅出现发送中气泡都不单独算成功
+- 消息仍带 `aria-busy` 或显示“仍在发送中”时继续等待；出现“未确认送达”或 45 秒后仍未结算则标为送达未确认，不清空输入框
 - 日志记录完整本地日期和时间；遇到“未确认送达”时标为待确认，避免自动重发造成重复消息
 - 发送前等不到聊天输入框时，尝试刷新目标会话一次，页面加载后继续执行同一次任务
 - 输入框等待超时日志记录页面加载状态、可见性、焦点和输入框候选数量；发送锁冲突记录锁年龄和持有标签页状态
@@ -88,21 +89,21 @@ muse.ai 的会话只能在网页端直接发消息，所以脚本走的是页面
 
 以下以 `1.2.3` 为例。发布时请使用尚未打标签的新版本号，并确保与脚本中的版本号一致。
 
-1. 完成代码修改，将 `muse-scheduler.user.js` 顶部的 `@version` 和代码内的 `VERSION` 都改为 `1.2.1`。
+1. 完成代码修改，将 `muse-scheduler.user.js` 顶部的 `@version` 和代码内的 `VERSION` 都改为与发布标签一致的版本号（本例为 `1.2.3`）。
 2. 在仓库目录执行以下命令。按本次修改添加相关文件。
 
    ```powershell
    node --check muse-scheduler.user.js
    git add -- muse-scheduler.user.js
-   git commit -m "Release v1.2.1"
+   git commit -m "Release v1.2.3"
    git push origin main
    ```
 
 3. 在 Actions 页面确认本次 `main` 检查通过，然后创建并推送版本标签。
 
    ```powershell
-   git tag -a v1.2.1 -m "Release v1.2.1"
-   git push origin refs/tags/v1.2.1
+   git tag -a v1.2.3 -m "Release v1.2.3"
+   git push origin refs/tags/v1.2.3
    ```
 
 4. 在 Actions 页面打开标签触发的运行记录。**Check userscript** 和 **Publish GitHub Release** 都成功后，在 **Releases** 页面查看新版本和 `muse-scheduler.user.js` 附件。

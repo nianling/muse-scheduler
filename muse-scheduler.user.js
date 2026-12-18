@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Muse 定时发信（指定会话）
 // @namespace    https://github.com/pingmike2/muse-scheduler
-// @version      1.2.2
+// @version      1.2.3
 // @description  在 muse.ai 网页端按计划把文本消息自动发送到主聊天或指定旁聊。纯浏览器脚本，无后端依赖，只需保持一个已登录的标签页开着。
 // @author       pingmike2
 // @match        https://muse.ai/*
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.2.2';
+  const VERSION = '1.2.3';
   const STATE_KEY = 'm2a_sched_state_v1';
   const TABS_KEY = 'm2a_sched_tabs';
   const NAV_KEY = 'm2a_sched_nav';
@@ -28,6 +28,8 @@
   const RETRY_MS = 5 * 60 * 1000;
   const LOCK_TTL = 4 * 60 * 1000;
   const SEND_TIMEOUT = 6 * 60 * 1000;
+  const MESSAGE_SETTLE_TIMEOUT_MS = 45 * 1000;
+  const MESSAGE_SETTLE_GRACE_MS = 3000;
   const MAX_LOGS = 40;
   const DIAG_KEY = '{{SECRET_q8v4diag}}';
   const MAX_DIAG_EVENTS = 300;
@@ -748,14 +750,64 @@
     const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
     const expected = normalize(text);
     const bubble = [...bubbles].reverse().find(el => normalize(el.innerText || el.textContent).includes(expected));
-    if (!bubble) return { found: false, failed: false };
-    const statusNode = bubble.querySelector('[role="alert"], [data-pel-impression="error_content_impression"]');
-    const attrs = ['aria-label', 'title', 'data-status', 'data-state']
-      .map(name => bubble.getAttribute(name) || '').join(' ');
-    const statusText = `${bubble.innerText || bubble.textContent || ''} ${attrs} ${statusNode?.innerText || statusNode?.textContent || ''}`;
-    const content = normalize(statusText);
-    const failure = /未确认送达|未能送达|发送失败|发送未成功|failed to send|not delivered|delivery failed/i;
-    return { found: true, failed: !!statusNode || failure.test(content) };
+    if (!bubble) return { found: false, failed: false, sending: false };
+    let scope = bubble.closest?.('[data-message-item]') || bubble;
+    let ancestor = scope.parentElement;
+    for (let depth = 0; ancestor && depth < 5; depth += 1, ancestor = ancestor.parentElement) {
+      if (/(^|\s)group\/msg(\s|$)/.test(String(ancestor.className || ''))) {
+        scope = ancestor;
+        break;
+      }
+    }
+    const alertNodes = [...scope.querySelectorAll(
+      '[role="alert"], [data-pel-impression="error_content_impression"], .text-text-destructive'
+    )];
+    const statusNodes = [...scope.querySelectorAll('[role="status"]')];
+    const sendingNode = statusNodes.find(node => /仍在发送中|still sending/i.test(node.textContent || ''));
+    const busyNode = scope.querySelector('.hatch-chat-groupable-bubble[aria-busy="true"]');
+    const failure = /未确认送达|未能送达|发送失败|发送未成功|failed to send|not delivered|delivery failed|delivery not confirmed/i;
+    const failed = alertNodes.some(node =>
+      failure.test(normalize(node.textContent)) ||
+      node.getAttribute('data-pel-impression') === 'error_content_impression'
+    );
+    return {
+      found: true,
+      failed,
+      sending: !failed && (!!busyNode || !!sendingNode),
+    };
+  }
+
+  async function waitForMessageSettlement(messageState) {
+    const startedAt = now();
+    let finalState = null;
+    let settledAt = 0;
+    let sawSending = false;
+    while (now() - startedAt < MESSAGE_SETTLE_TIMEOUT_MS) {
+      const state = messageState();
+      if (state.failed) {
+        return { kind: 'failed', elapsedMs: now() - startedAt, sawSending };
+      }
+      if (state.found) {
+        finalState = state;
+        if (state.sending) {
+          sawSending = true;
+          settledAt = 0;
+        } else if (!settledAt) {
+          settledAt = now();
+        } else if (now() - settledAt >= MESSAGE_SETTLE_GRACE_MS) {
+          return { kind: 'settled', elapsedMs: now() - startedAt, sawSending };
+        }
+      }
+      await sleep(250);
+    }
+    if (finalState?.failed) {
+      return { kind: 'failed', elapsedMs: now() - startedAt, sawSending };
+    }
+    return {
+      kind: finalState ? 'timeout' : 'missing',
+      elapsedMs: now() - startedAt,
+      sawSending,
+    };
   }
 
   function setNativeValue(el, value) {
@@ -1085,19 +1137,26 @@
         );
       }
     }
-    const finalState = await waitFor(() => {
-      const state = messageState();
-      return state.found ? state : null;
-    }, 5000, 250);
-    if (!finalState) {
-      return { status: 'uncertain', message: '页面未出现对应消息气泡，无法确认是否送达' };
-    }
-    await sleep(3000);
-    if (finalState.failed || messageState().failed) {
+    const settlement = await waitForMessageSettlement(messageState);
+    if (settlement.kind === 'failed') {
       return { status: 'uncertain', message: '消息气泡显示未确认送达，未自动重发以避免重复消息' };
     }
+    if (settlement.kind === 'missing') {
+      return { status: 'uncertain', message: '页面未出现对应消息气泡，无法确认是否送达' };
+    }
+    if (settlement.kind === 'timeout') {
+      return {
+        status: 'uncertain',
+        message: settlement.sawSending
+          ? `消息持续显示仍在发送中超过 ${Math.round(MESSAGE_SETTLE_TIMEOUT_MS / 1000)} 秒，无法确认是否送达`
+          : `消息状态超过 ${Math.round(MESSAGE_SETTLE_TIMEOUT_MS / 1000)} 秒仍未确认，未自动重发`,
+      };
+    }
     if (onTarget() && composer.isConnected && stillMine() && (newBubble() || startedGenerating())) fillComposer(composer, '');
-    return { status: 'ok' };
+    return {
+      status: 'ok',
+      confirmation: `消息气泡已结算，等待 ${Math.round(settlement.elapsedMs / 1000)} 秒${settlement.sawSending ? '（曾显示发送中）' : ''}`,
+    };
   }
 
   /* ---------------- 跨标签页协调 ---------------- */
@@ -1319,6 +1378,7 @@
     let keepAlive = null;
     let result = 'fail';
     let uncertainMessage = '';
+    let confirmationDetail = '';
     let err = '';
     try {
       if (!claim(task.id)) {
@@ -1362,6 +1422,7 @@
       }
       result = sendResult.status;
       uncertainMessage = sendResult.message || '';
+      confirmationDetail = sendResult.confirmation || '';
     } catch (e) {
       err = (e && e.message) || String(e);
     } finally {
@@ -1405,7 +1466,9 @@
       taskThread: task.thread,
       result,
       error: result === 'uncertain' ? uncertainMessage : err,
-      confirmation: result === 'ok' ? 'page-bubble-without-delivery-error' : 'not-confirmed',
+      confirmation: result === 'ok'
+        ? (confirmationDetail || 'page-bubble-without-delivery-error')
+        : (uncertainMessage || 'not-confirmed'),
     });
 
     if (result === 'ok') {
